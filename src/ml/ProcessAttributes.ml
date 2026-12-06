@@ -10,11 +10,11 @@ let rec findDocAttribute attributes =
         [
           {
             pstr_desc =
-              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string (doc, _))}, _);
+              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string doc)}, _);
           };
         ] )
     :: _ ->
-    Some doc
+    Some (String_literal.string_semantic doc)
   | _ :: rest -> findDocAttribute rest
 
 let rec findDeprecatedAttribute attributes =
@@ -26,11 +26,11 @@ let rec findDeprecatedAttribute attributes =
         [
           {
             pstr_desc =
-              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string (msg, _))}, _);
+              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string msg)}, _);
           };
         ] )
     :: _ ->
-    Some msg
+    Some (String_literal.string_semantic msg)
   | ({Asttypes.txt = "deprecated"}, _) :: _ -> Some ""
   | _ :: rest -> findDeprecatedAttribute rest
 

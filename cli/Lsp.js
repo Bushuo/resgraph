@@ -3,14 +3,14 @@
 
 let Url = require("url");
 let Utils = require("./Utils.js");
-let Stdlib = require("@rescript/runtime/lib/js/Stdlib.js");
+let Stdlib = require("@rescript/runtime/lib/js/Stdlib.cjs");
 let Nodefs = require("node:fs");
 let Nodepath = require("node:path");
 let InitProject = require("./InitProject.js");
-let Stdlib_Dict = require("@rescript/runtime/lib/js/Stdlib_Dict.js");
-let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.js");
+let Stdlib_Dict = require("@rescript/runtime/lib/js/Stdlib_Dict.cjs");
+let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.cjs");
 let VscodeJsonrpc = require("vscode-jsonrpc");
-let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.js");
+let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.cjs");
 let GeneratedArtifacts = require("./GeneratedArtifacts.js");
 let LspCompleteGraphQL = require("./LspCompleteGraphQL.js");
 let MessagesJs = require("vscode-jsonrpc/lib/messages.js");
@@ -210,11 +210,9 @@ function start(mode, configFilePath) {
   GeneratedArtifacts.sync(config, config.schemas, configFilePath);
   let currentResults = {};
   let resFilesCache = {};
-  let filesWithDiagnostics = {
-    contents: []
-  };
+  let filesWithDiagnostics = [];
   let publishDiagnostics = () => {
-    let filesWithDiagnosticsAtLastPublish = filesWithDiagnostics.contents.slice();
+    let filesWithDiagnosticsAtLastPublish = filesWithDiagnostics.slice();
     let errorsByFile = {};
     config.schemas.forEach(schema => {
       let match = currentResults[schema.name];
@@ -247,7 +245,7 @@ function start(mode, configFilePath) {
       }));
       return file;
     });
-    filesWithDiagnostics.contents = currentFilesWithDiagnostics;
+    filesWithDiagnostics = currentFilesWithDiagnostics;
     filesWithDiagnosticsAtLastPublish.forEach(fileName => {
       if (!currentFilesWithDiagnostics.includes(fileName)) {
         return sendFn.contents(asMessage({
@@ -268,7 +266,7 @@ function start(mode, configFilePath) {
     publishDiagnostics();
   }, _schema => {}, schema));
   let openedFile = (uri, text) => {
-    console.error(`opened ` + uri);
+    console.error(`opened ${uri}`);
     let match = Nodepath.extname(uri);
     if (match !== ".res") {
       return;
@@ -461,6 +459,12 @@ process.on("unhandledRejection", (err, _p) => {
 
 let Console;
 
+let Message$Error$make = make;
+
+let Message$InitializeResult$make = make$1;
+
+let Message$Response$make = make$2;
+
 exports.initialized = initialized;
 exports.shutdownRequestAlreadyReceived = shutdownRequestAlreadyReceived;
 exports.Console = Console;
@@ -471,4 +475,7 @@ exports.sendFn = sendFn;
 exports.send = send;
 exports.Rpc = Rpc;
 exports.start = start;
+exports.Message$Error$make = Message$Error$make;
+exports.Message$InitializeResult$make = Message$InitializeResult$make;
+exports.Message$Response$make = Message$Response$make;
 /*  Not a pure module */

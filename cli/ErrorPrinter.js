@@ -8,8 +8,8 @@ let Nodeos = require("node:os");
 let Chalk$1 = {};
 
 function prettyPrintDiagnostic(lines, diagnostic) {
-  let fileLocText = Chalk.blackBright((diagnostic.range.start.line + 1 | 0).toString() + `:` + (diagnostic.range.start.character + 1 | 0).toString() + `-` + (diagnostic.range.end.line + 1 | 0).toString() + `:` + (diagnostic.range.end.character + 1 | 0).toString());
-  console.log(Chalk.red("Error in file:") + ` ` + Chalk.blueBright(diagnostic.file) + `:` + fileLocText);
+  let fileLocText = Chalk.blackBright(`${(diagnostic.range.start.line + 1 | 0).toString()}:${(diagnostic.range.start.character + 1 | 0).toString()}-${(diagnostic.range.end.line + 1 | 0).toString()}:${(diagnostic.range.end.character + 1 | 0).toString()}`);
+  console.log(`${Chalk.red("Error in file:")} ${Chalk.blueBright(diagnostic.file)}:${fileLocText}`);
   console.log("\n");
   lines.forEach((line, index) => {
     if (!(index > (diagnostic.range.start.line - 5 | 0) && index < (diagnostic.range.end.line + 5 | 0))) {
@@ -20,10 +20,10 @@ function prettyPrintDiagnostic(lines, diagnostic) {
       let highlightStartOffset = index === diagnostic.range.start.line ? diagnostic.range.start.character : 0;
       let highlightEndOffset = index === diagnostic.range.end.line ? diagnostic.range.end.character : line.length;
       let lineText = line.slice(0, highlightStartOffset) + Chalk.bold.red(line.slice(highlightStartOffset, highlightEndOffset)) + line.slice(highlightEndOffset);
-      console.log(`  ` + Chalk.bold.red((index + 1 | 0).toString()) + ` ` + Chalk.blackBright(`┆`) + ` ` + lineText);
+      console.log(`  ${Chalk.bold.red((index + 1 | 0).toString())} ${Chalk.blackBright(`┆`)} ${lineText}`);
       return;
     }
-    console.log(`  ` + (index + 1 | 0).toString() + ` ` + Chalk.blackBright(`┆`) + ` ` + line);
+    console.log(`  ${(index + 1 | 0).toString()} ${Chalk.blackBright(`┆`)} ${line}`);
   });
   console.log("\n  " + diagnostic.message);
 }

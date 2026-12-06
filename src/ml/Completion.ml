@@ -56,14 +56,14 @@ let completionWithParser ~debug ~path ~pos ~currentFile ~text =
 
   if Filename.check_suffix path ".res" then (
     let parser =
-      Res_driver.parsing_engine.parse_implementation ~for_printer:false
+      Res_driver.parsing_engine.parse_implementation
     in
     let {Res_driver.parsetree = str} = parser ~filename:currentFile in
     iterator.structure iterator str |> ignore;
     if !found = false then if debug then Printf.printf "XXX Not found!\n";
     !result)
   else if Filename.check_suffix path ".resi" then (
-    let parser = Res_driver.parsing_engine.parse_interface ~for_printer:false in
+    let parser = Res_driver.parsing_engine.parse_interface in
     let {Res_driver.parsetree = signature} = parser ~filename:currentFile in
     iterator.signature iterator signature |> ignore;
     if !found = false then if debug then Printf.printf "XXX Not found!\n";

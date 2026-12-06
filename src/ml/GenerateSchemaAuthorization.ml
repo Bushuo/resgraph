@@ -15,18 +15,12 @@ let isUnitType ~env ~package typ =
 let objectFieldNames ~env ~package typ =
   let rec fields acc typ =
     match (TypeUtils.expandTransparentAlias ~env ~package typ).desc with
-    | Tfield (name, kind, _fieldType, rest) ->
-      let acc =
-        match Btype.field_kind_repr kind with
-        | Fpresent -> name :: acc
-        | Fabsent | Fvar _ -> acc
-      in
-      fields acc rest
+    | Tfield {name; rest; _} -> fields (name :: acc) rest
     | Tnil | Tvar _ -> Some (List.rev acc)
     | _ -> None
   in
   match (TypeUtils.expandTransparentAlias ~env ~package typ).desc with
-  | Tobject (row, _) -> fields [] row
+  | Tobject row -> fields [] row
   | Tvar _ -> Some []
   | _ -> None
 

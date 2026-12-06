@@ -1,5 +1,3 @@
-[@@@warning "-11"]
-
 (* Copyright (C) 2020- Hongbo Zhang, Authors of ReScript
  * 
  * This program is free software: you can redistribute it and/or modify
@@ -26,11 +24,10 @@
 
 let rec is_obj_literal (x : _ Flow_ast.Expression.t) : bool =
   match snd x with
-  | Identifier (_, {name = "undefined"}) -> true
-  | Literal {value; _} -> (
-    match value with
-    | String _ | Boolean _ | Null | Number _ | BigInt _ | RegExp _ -> true
-    | _ -> false)
+  | Identifier (_, {name = "undefined"})
+  | StringLiteral _ | BooleanLiteral _ | NullLiteral _ | NumberLiteral _
+  | BigIntLiteral _ | RegExpLiteral _ | ModuleRefLiteral _ ->
+    true
   | Unary {operator = Minus; argument} -> is_obj_literal argument
   | Object {properties} -> Ext_list.for_all properties is_literal_kv
   | Array {elements} ->
@@ -67,20 +64,23 @@ let classify_exp (prog : _ Flow_ast.Expression.t) : Js_raw_info.exp =
           predicate = None;
         } ) ->
     Js_function {arity = List.length params; arrow = true}
-  | _, Literal {value; comments; _} -> (
-    match value with
-    | String _ | Boolean _ | Null | Number _ | BigInt _ | RegExp _ ->
-      let comment =
-        match comments with
-        | None -> None
-        | Some {leading = [(_, {kind = Block; text = comment})]} ->
-          Some ("/*" ^ comment ^ "*/")
-        | Some {leading = [(_, {kind = Line; text = comment})]} ->
-          Some ("//" ^ comment)
-        | Some _ -> None
-      in
-      Js_literal {comment}
-    | _ -> if is_obj_literal prog then Js_literal {comment = None} else Js_exp_unknown)
+  | _, StringLiteral {comments}
+  | _, BooleanLiteral {comments}
+  | _, NullLiteral comments
+  | _, NumberLiteral {comments}
+  | _, BigIntLiteral {comments}
+  | _, RegExpLiteral {comments}
+  | _, ModuleRefLiteral {comments} ->
+    let comment =
+      match comments with
+      | None -> None
+      | Some {leading = [(_, {kind = Block; text = comment})]} ->
+        Some ("/*" ^ comment ^ "*/")
+      | Some {leading = [(_, {kind = Line; text = comment})]} ->
+        Some ("//" ^ comment)
+      | Some _ -> None
+    in
+    Js_literal {comment}
   | _, Identifier (_, {name = "undefined"}) -> Js_literal {comment = None}
   | _, _ ->
     if is_obj_literal prog then Js_literal {comment = None} else Js_exp_unknown

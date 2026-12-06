@@ -3,7 +3,7 @@ open GenerateSchemaDiagnostics
 
 let findInterfacesOfType code ~schemaState =
   let {Res_driver.parsetree = structure} =
-    Res_driver.parse_implementation_from_source ~for_printer:true ~source:code
+    Res_driver.parse_implementation_from_source ~source:code
       ~display_filename:"-"
   in
   match structure with
@@ -70,12 +70,12 @@ let extractGqlAttribute ~(schemaState : GenerateSchemaTypes.schemaState)
                   Pstr_eval
                     ( {
                         pexp_desc =
-                          Pexp_constant (Pconst_string (interfaceId, _));
+                          Pexp_constant (Pconst_string interfaceId);
                       },
                       _ );
               };
             ] ->
-          Some (InterfaceResolver {interfaceId})
+          Some (InterfaceResolver {interfaceId = String_literal.string_semantic interfaceId})
         | _ ->
           schemaState
           |> addDiagnostic
@@ -132,12 +132,12 @@ let extractGqlImplementsAttributes
                   Pstr_eval
                     ( {
                         pexp_desc =
-                          Pexp_constant (Pconst_string (interfaceName, _));
+                          Pexp_constant (Pconst_string interfaceName);
                       },
                       _ );
               };
             ] ->
-          Some {interfaceName; loc = name.loc; fileUri = env.file.uri}
+          Some {interfaceName = String_literal.string_semantic interfaceName; loc = name.loc; fileUri = env.file.uri}
         | _ ->
           schemaState
           |> addDiagnostic
@@ -207,7 +207,7 @@ let reasonStringFromPayload ~annotation ~schemaState
              if Longident.last field.lid.txt <> "reason" then None
              else
                match field.x.pexp_desc with
-               | Pexp_constant (Pconst_string (reason, _)) -> Some reason
+               | Pexp_constant (Pconst_string reason) -> Some (String_literal.string_semantic reason)
                | _ -> None)
     | _ -> None
   in
@@ -629,10 +629,10 @@ let nameFromAttribute (attributes : Parsetree.attributes) ~default =
                 {
                   pstr_desc =
                     Pstr_eval
-                      ({pexp_desc = Pexp_constant (Pconst_string (name, _))}, _);
+                      ({pexp_desc = Pexp_constant (Pconst_string name)}, _);
                 };
               ] ) ->
-          Some name
+          Some (String_literal.string_semantic name)
         | _ -> None)
   with
   | Some name -> name

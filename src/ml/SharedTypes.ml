@@ -429,7 +429,7 @@ type package = {
   opens: path list;
   uncurried: bool;
   rescriptVersion: int * int;
-  autocomplete: file list Misc.StringMap.t;
+  autocomplete: file list Misc.String_map.t;
 }
 
 let allFilesInPackage package =

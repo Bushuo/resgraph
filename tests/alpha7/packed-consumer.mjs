@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync, writeFileSync, mkdirSync, readFileSync} from 'node:fs';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const fixture = mkdtempSync(path.join(tmpdir(), 'resgraph-alpha7-consumer-'));
+const run = (command, args, options = {}) => execFileSync(command, args, {cwd: fixture, stdio: 'inherit', ...options});
+const archive = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json'], {cwd: root, encoding: 'utf8'}))[0].filename);
+writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({name:'resgraph-alpha7-consumer', private:true, type:'module', dependencies:{resgraph:`file:${archive}`, rescript:'13.0.0-alpha.7', '@rescript/runtime':'13.0.0-alpha.7', graphql:'16.14.2', dataloader:'2.2.3'}}));
+run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund']);
+// These exact upstream binding repairs remain a documented explicit prerequisite.
+run(process.execPath, ['node_modules/resgraph/scripts/apply-binding-patches.mjs']);
+const packageRoot = path.join(fixture, 'node_modules/resgraph');
+const metadata = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8'));
+assert.equal(metadata.name, 'resgraph');
+assert.equal(metadata.peerDependencies.rescript, '13.0.0-alpha.7');
+mkdirSync(path.join(fixture, 'schema/__generated__'), {recursive:true});
+writeFileSync(path.join(fixture, 'schema/Hello.res'), '@gql.type\ntype query\n@gql.field\nlet hello = (_: query): string => "hello"\n');
+writeFileSync(path.join(fixture, 'schema/ResGraphContext.res'), 'type context = unit\n');
+writeFileSync(path.join(fixture, 'rescript.json'), JSON.stringify({name:'resgraph-alpha7-consumer', sources:[{dir:'schema',subdirs:true}], dependencies:['resgraph'], 'package-specs':{module:'esmodule'}, suffix:'.mjs'}));
+writeFileSync(path.join(fixture, 'resgraph.json'), JSON.stringify({src:'./schema', outputFolder:'./schema/__generated__', dumpSchemaSdl:true}));
+run('node_modules/.bin/rescript', ['build']);
+run('node_modules/.bin/resgraph', ['build'], {env:{...process.env, RESGRAPH_INCREMENTAL_CACHE:'false'}});
+assert.match(readFileSync(path.join(fixture, 'schema/__generated__/schema.graphql'), 'utf8'), /hello: String!/);
+run('node_modules/.bin/rescript', ['build']);
+writeFileSync(path.join(fixture, 'verify.mjs'), `import assert from 'node:assert/strict';\nimport {graphql,validateSchema} from 'graphql';\nimport {schema} from './schema/__generated__/ResGraphSchema.mjs';\nassert.deepEqual(validateSchema(schema), []);\nassert.deepEqual(JSON.parse(JSON.stringify(await graphql({schema, source:'{ hello }'}))), {data:{hello:'hello'}});\nconsole.log('Packed alpha.7 consumer: hello passed');\n`);
+run(process.execPath, ['verify.mjs']);
+// Exercise the real bundled CLI's unsupported-platform path, without paid runners.
+const fakePlatform = `import os from 'node:os'; import {syncBuiltinESMExports} from 'node:module'; os.platform=()=> 'freebsd'; os.arch=()=> 'riscv64'; syncBuiltinESMExports(); process.argv=['node','resgraph','build']; await import('resgraph/dist/Cli.mjs');`;
+const result = spawnSync(process.execPath, ['--input-type=module','-e',fakePlatform], {cwd:fixture,encoding:'utf8'});
+assert.notEqual(result.status, 0);
+assert.match(result.stdout + result.stderr, /Unsupported ResGraph alpha\.7 generator platform/);
+console.log(`Uncached native dispatch, compilation, execution and unsupported-platform guard passed: ${fixture}`);

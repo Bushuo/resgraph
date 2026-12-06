@@ -7,16 +7,16 @@ let Nodeos = require("node:os");
 let Process = require("process");
 let Chokidar = require("chokidar").default;
 let Nodepath = require("node:path");
-let Belt_Array = require("@rescript/runtime/lib/js/Belt_Array.js");
-let Stdlib_Exn = require("@rescript/runtime/lib/js/Stdlib_Exn.js");
-let Stdlib_JSON = require("@rescript/runtime/lib/js/Stdlib_JSON.js");
-let Stdlib_Lazy = require("@rescript/runtime/lib/js/Stdlib_Lazy.js");
-let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.js");
-let Stdlib_Float = require("@rescript/runtime/lib/js/Stdlib_Float.js");
-let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.js");
-let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.js");
+let Stdlib_JSON = require("@rescript/runtime/lib/js/Stdlib_JSON.cjs");
+let Stdlib_Lazy = require("@rescript/runtime/lib/js/Stdlib_Lazy.cjs");
+let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.cjs");
+let Stdlib_Float = require("@rescript/runtime/lib/js/Stdlib_Float.cjs");
+let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.cjs");
+let Stdlib_JsError = require("@rescript/runtime/lib/js/Stdlib_JsError.cjs");
+let Primitive_array = require("@rescript/runtime/lib/js/Primitive_array.cjs");
+let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.cjs");
 let Nodechild_process = require("node:child_process");
-let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.js");
+let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.cjs");
 
 let isWindows = (process.platform === "win32");
 
@@ -98,7 +98,7 @@ function privateCliCallToArgs(call) {
       }
     case "Completion" :
       let position = call.position;
-      return Belt_Array.concatMany([
+      return Primitive_array.spread([
         [
           "completion",
           call.filePath,
@@ -110,7 +110,7 @@ function privateCliCallToArgs(call) {
       ]);
     case "Hover" :
       let position$1 = call.position;
-      return Belt_Array.concatMany([
+      return Primitive_array.spread([
         [
           "hover",
           call.filePath,
@@ -120,7 +120,7 @@ function privateCliCallToArgs(call) {
         optionStringToArray(call.stateName)
       ]);
     case "HoverGraphQL" :
-      return Belt_Array.concatMany([
+      return Primitive_array.spread([
         [
           "hover-graphql",
           call.filePath,
@@ -129,7 +129,7 @@ function privateCliCallToArgs(call) {
         optionStringToArray(call.stateName)
       ]);
     case "Definition" :
-      return Belt_Array.concatMany([
+      return Primitive_array.spread([
         [
           "definition-graphql",
           call.filePath,
@@ -138,7 +138,7 @@ function privateCliCallToArgs(call) {
         optionStringToArray(call.stateName)
       ]);
     case "FindDefinition" :
-      return Belt_Array.concatMany([
+      return Primitive_array.spread([
         [
           "find-definition",
           call.filePath,
@@ -161,7 +161,17 @@ function callPrivateCli(command) {
   } else {
     let match = Nodeos.platform();
     let match$1 = Nodeos.arch();
-    let tmp = match === "darwin" && match$1 === "arm64" ? "darwinarm64" : match;
+    let tmp;
+    switch (match) {
+      case "darwin" :
+        tmp = match$1 === "arm64" ? "darwinarm64" : Stdlib_JsError.throwWithMessage(`Unsupported ResGraph alpha.7 generator platform: ${match}/${match$1}. Supported: darwin/arm64 and linux/x64 (glibc).`);
+        break;
+      case "linux" :
+        tmp = match$1 === "x64" ? "linux" : Stdlib_JsError.throwWithMessage(`Unsupported ResGraph alpha.7 generator platform: ${match}/${match$1}. Supported: darwin/arm64 and linux/x64 (glibc).`);
+        break;
+      default:
+        tmp = Stdlib_JsError.throwWithMessage(`Unsupported ResGraph alpha.7 generator platform: ${match}/${match$1}. Supported: darwin/arm64 and linux/x64 (glibc).`);
+    }
     binLocation = "../bin/" + tmp + "/resgraph.exe";
   }
   return JSON.parse(Nodechild_process.execFileSync(new Url.URL(binLocation, import.meta.url).pathname, privateCliCallToArgs(command), {
@@ -173,7 +183,7 @@ function formatFindDefinitionText(item) {
   let match = item.range;
   let end_ = match.end;
   let start = match.start;
-  return `path: ` + item.path + `\nkind: ` + item.kind + `\nfile: ` + item.file + `\nrange: ` + start.line.toString() + `:` + start.column.toString() + `-` + end_.line.toString() + `:` + end_.column.toString();
+  return `path: ${item.path}\nkind: ${item.kind}\nfile: ${item.file}\nrange: ${start.line.toString()}:${start.column.toString()}-${end_.line.toString()}:${end_.column.toString()}`;
 }
 
 function stringifyFindDefinitionJson(item) {
@@ -265,12 +275,12 @@ function setupWatcher(onResult, onStartRebuild, config) {
       });
     } catch (raw_error) {
       let error = Primitive_exceptions.internalToException(raw_error);
-      if (error.RE_EXN_ID === Stdlib_Exn.$$Error) {
-        console.error(`[` + config.name + `] Generator process failed.`);
+      if (error.RE_EXN_ID === "JsExn") {
+        console.error(`[${config.name}] Generator process failed.`);
         console.error(error._1);
         return onResult(config, "GeneratorProcessFailure");
       } else {
-        console.error(`[` + config.name + `] Generator process failed.`);
+        console.error(`[${config.name}] Generator process failed.`);
         return onResult(config, "GeneratorProcessFailure");
       }
     }
@@ -502,21 +512,17 @@ function schemaForFile(config, filePath) {
 
 function schemaForGraphqlFile(config, filePath) {
   let filePath$1 = canonicalPath(filePath);
-  let mostSpecificSchema = {
-    contents: undefined
-  };
-  let mostSpecificLength = {
-    contents: -1
-  };
+  let mostSpecificSchema;
+  let mostSpecificLength = -1;
   config.schemas.forEach(schema => {
     let outputFolder = canonicalPath(schema.outputFolder);
-    if (pathMatches(filePath$1, outputFolder) && outputFolder.length > mostSpecificLength.contents) {
-      mostSpecificSchema.contents = schema;
-      mostSpecificLength.contents = outputFolder.length;
+    if (!(pathMatches(filePath$1, outputFolder) && outputFolder.length > mostSpecificLength)) {
       return;
     }
+    mostSpecificSchema = schema;
+    mostSpecificLength = outputFolder.length;
   });
-  return Stdlib_Option.orElse(mostSpecificSchema.contents, findSchema(config, config.defaultSchema));
+  return Stdlib_Option.orElse(mostSpecificSchema, findSchema(config, config.defaultSchema));
 }
 
 exports.isWindows = isWindows;

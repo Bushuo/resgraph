@@ -26,7 +26,6 @@ type projectIssues =
   | IncludePathOutsideProject({schemaName: string, path: string, projectRoot: string})
 
 module Console = Stdlib.Console
-module JsExn = Js.Exn
 
 type readFileError = FileDoesNotExist | FileCouldNotBeRead(option<string>)
 let readFile = (relativePath, ~dir) => {
@@ -36,7 +35,7 @@ let readFile = (relativePath, ~dir) => {
     try {
       path->Fs.readFileSync->Buffer.toStringWithEncoding(StringEncoding.utf8)->Ok
     } catch {
-    | Exn.Error(_) => Error(FileCouldNotBeRead(None))
+    | JsExn(_) => Error(FileCouldNotBeRead(None))
     }
   } else {
     Error(FileDoesNotExist)

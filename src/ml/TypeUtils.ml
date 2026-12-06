@@ -29,14 +29,11 @@ let instantiateType ~typeParams ~typeArgs (t : Types.type_expr) =
       | Tsubst t -> loop t
       | Tvariant rd -> {t with desc = Tvariant (rowDesc rd)}
       | Tnil -> t
-      | Tarrow (arg, ret, c, arity) ->
-        {
-          t with
-          desc = Tarrow ({arg with typ = loop arg.typ}, loop ret, c, arity);
-        }
+      | Tarrow (args, ret) ->
+        {t with desc = Tarrow (List.map (fun (arg : Types.arg) -> {arg with typ = loop arg.typ}) args, loop ret)}
       | Ttuple tl -> {t with desc = Ttuple (tl |> List.map loop)}
-      | Tobject (t, r) -> {t with desc = Tobject (loop t, r)}
-      | Tfield (n, k, t1, t2) -> {t with desc = Tfield (n, k, loop t1, loop t2)}
+      | Tobject row -> {t with desc = Tobject (loop row)}
+      | Tfield field -> {t with desc = Tfield {field with typ = loop field.typ; rest = loop field.rest}}
       | Tpoly (t, []) -> loop t
       | Tpoly (t, tl) -> {t with desc = Tpoly (loop t, tl |> List.map loop)}
       | Tpackage (p, l, tl) ->

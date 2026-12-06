@@ -34,8 +34,9 @@ let rec extractFunctionType ~env ~package typ =
   let rec loop ~env acc (t : Types.type_expr) =
     match t.desc with
     | Tlink t1 | Tsubst t1 | Tpoly (t1, []) -> loop ~env acc t1
-    | Tarrow ({lbl; typ = tArg}, tRet, _, _) ->
-      loop ~env ((lbl, tArg) :: acc) tRet
+    | Tarrow (args, tRet) ->
+      let acc = List.fold_left (fun acc ({Types.lbl; typ} : Types.arg) -> (lbl, typ) :: acc) acc args in
+      loop ~env acc tRet
     | Tconstr (Pident {name = "function$"}, [t; _], _) ->
       extractFunctionType ~env ~package t
     | Tconstr (path, typeArgs, _) -> (
@@ -450,10 +451,10 @@ let rec findGraphQLType ~(env : SharedTypes.QueryEnv.t)
                        (Shared.typeToString typ);
                  };
           None))
-    | Tobject (t, _) -> (
+    | Tobject t -> (
       let rec extractObjectFields ?(items = []) ~objectTypeName typ =
         match typ with
-        | {Types.desc = Tfield (name, _kind, typ, next)} ->
+        | {Types.desc = Tfield {name; typ; rest = next; _}} ->
           extractObjectFields ~objectTypeName
             ~items:
               (( name,

@@ -4,11 +4,10 @@
 let Utils = require("./Utils.js");
 let Nodefs = require("node:fs");
 let Nodepath = require("node:path");
-let Stdlib_Exn = require("@rescript/runtime/lib/js/Stdlib_Exn.js");
-let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.js");
-let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.js");
+let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.cjs");
+let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.cjs");
 let GeneratedArtifacts = require("./GeneratedArtifacts.js");
-let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.js");
+let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.cjs");
 
 function readFile(relativePath, dir) {
   let path = Nodepath.resolve(dir, relativePath);
@@ -25,7 +24,7 @@ function readFile(relativePath, dir) {
     };
   } catch (raw_exn) {
     let exn = Primitive_exceptions.internalToException(raw_exn);
-    if (exn.RE_EXN_ID === Stdlib_Exn.$$Error) {
+    if (exn.RE_EXN_ID === "JsExn") {
       return {
         TAG: "Error",
         _0: {
@@ -279,49 +278,49 @@ function printProjectIssues(issues) {
     } else {
       switch (issue.TAG) {
         case "OutputFolderDoesNotExist" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" outputFolder "` + issue.path + `" does not exist or cannot be accessed.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" outputFolder "${issue.path}" does not exist or cannot be accessed.`);
           return;
         case "ProjectRootDoesNotExist" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" projectRoot "` + issue.path + `" does not exist or cannot be accessed.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" projectRoot "${issue.path}" does not exist or cannot be accessed.`);
           return;
         case "IncludePathDoesNotExist" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" include path "` + issue.path + `" does not exist or cannot be accessed.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" include path "${issue.path}" does not exist or cannot be accessed.`);
           return;
         case "ExcludePathDoesNotExist" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" exclude path "` + issue.path + `" does not exist or cannot be accessed.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" exclude path "${issue.path}" does not exist or cannot be accessed.`);
           return;
         case "DuplicateOutputFolder" :
-          console.error(`- 🚫 Schemas "` + issue.firstSchema + `" and "` + issue.secondSchema + `" use the same outputFolder "` + issue.path + `".`);
+          console.error(`- 🚫 Schemas "${issue.firstSchema}" and "${issue.secondSchema}" use the same outputFolder "${issue.path}".`);
           return;
         case "DuplicateAuthorizationArtifactPath" :
-          console.error(`- 🚫 Schemas "` + issue.firstSchema + `" and "` + issue.secondSchema + `" use the same authorization manifest or baseline path "` + issue.path + `".`);
+          console.error(`- 🚫 Schemas "${issue.firstSchema}" and "${issue.secondSchema}" use the same authorization manifest or baseline path "${issue.path}".`);
           return;
         case "AuthorizationPathCollidesWithGeneratedArtifact" :
-          console.error(`- 🚫 Schemas "` + issue.authorizationSchema + `" and "` + issue.generatedSchema + `" configure authorization and generated artifacts at the same path "` + issue.path + `".`);
+          console.error(`- 🚫 Schemas "${issue.authorizationSchema}" and "${issue.generatedSchema}" configure authorization and generated artifacts at the same path "${issue.path}".`);
           return;
         case "AuthorizationPathCollidesWithOwnershipManifest" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" configures an authorization artifact at the reserved schema ownership manifest path "` + issue.path + `".`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" configures an authorization artifact at the reserved schema ownership manifest path "${issue.path}".`);
           return;
         case "DuplicateModuleName" :
-          console.error(`- 🚫 Schemas "` + issue.firstSchema + `" and "` + issue.secondSchema + `" use moduleName "` + issue.moduleName + `" in the same ReScript package.`);
+          console.error(`- 🚫 Schemas "${issue.firstSchema}" and "${issue.secondSchema}" use moduleName "${issue.moduleName}" in the same ReScript package.`);
           return;
         case "DuplicateSchemaStateName" :
-          console.error(`- 🚫 Schemas "` + issue.firstSchema + `" and "` + issue.secondSchema + `" have names that collide on case-insensitive filesystems in the same ReScript package.`);
+          console.error(`- 🚫 Schemas "${issue.firstSchema}" and "${issue.secondSchema}" have names that collide on case-insensitive filesystems in the same ReScript package.`);
           return;
         case "DefaultSchemaDoesNotExist" :
-          console.error(`- 🚫 defaultSchema "` + issue.schemaName + `" does not name a configured schema.`);
+          console.error(`- 🚫 defaultSchema "${issue.schemaName}" does not name a configured schema.`);
           return;
         case "InvalidSchemaName" :
-          console.error(`- 🚫 Schema name "` + issue.schemaName + `" may contain only letters, numbers, underscores, and hyphens.`);
+          console.error(`- 🚫 Schema name "${issue.schemaName}" may contain only letters, numbers, underscores, and hyphens.`);
           return;
         case "InvalidModuleName" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" moduleName "` + issue.moduleName + `" is not a valid ReScript module name.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" moduleName "${issue.moduleName}" is not a valid ReScript module name.`);
           return;
         case "InvalidContextType" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" contextType "` + issue.contextType + `" is not a valid qualified ReScript type.`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" contextType "${issue.contextType}" is not a valid qualified ReScript type.`);
           return;
         case "IncludePathOutsideProject" :
-          console.error(`- 🚫 Schema "` + issue.schemaName + `" include path "` + issue.path + `" is outside projectRoot "` + issue.projectRoot + `".`);
+          console.error(`- 🚫 Schema "${issue.schemaName}" include path "${issue.path}" is outside projectRoot "${issue.projectRoot}".`);
           return;
       }
     }
@@ -330,10 +329,7 @@ function printProjectIssues(issues) {
 
 let Console;
 
-let JsExn;
-
 exports.Console = Console;
-exports.JsExn = JsExn;
 exports.readFile = readFile;
 exports.validSchemaName = validSchemaName;
 exports.validModuleName = validModuleName;

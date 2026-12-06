@@ -16,7 +16,6 @@
 (* Environment handling *)
 
 open Cmi_format
-open Config
 open Misc
 open Asttypes
 open Longident
@@ -24,16 +23,22 @@ open Path
 open Types
 open Btype
 
-let value_declarations : (string * Location.t, unit -> unit) Hashtbl.t =
-  Hashtbl.create 16
 (* This table is used to usage of value declarations.  A declaration is
    identified with its name and location.  The callback attached to a
    declaration is called whenever the value is used explicitly
    (lookup_value) or implicitly (inclusion test between signatures,
    cf Includemod.value_descriptions). *)
 
-let type_declarations = Hashtbl.create 16
-let module_declarations = Hashtbl.create 16
+let value_declarations_key =
+  Request_local.new_key (fun () ->
+      (Hashtbl.create 16 : (string * Location.t, unit -> unit) Hashtbl.t))
+let value_declarations () = Domain.DLS.get value_declarations_key
+
+let type_declarations_key = Request_local.new_key (fun () -> Hashtbl.create 16)
+let type_declarations () = Domain.DLS.get type_declarations_key
+let module_declarations_key =
+  Request_local.new_key (fun () -> Hashtbl.create 16)
+let module_declarations () = Domain.DLS.get module_declarations_key
 
 type constructor_usage = Positive | Pattern | Privatize
 type constructor_usages = {
@@ -48,11 +53,14 @@ let add_constructor_usage cu = function
 let constructor_usages () =
   {cu_positive = false; cu_pattern = false; cu_privatize = false}
 
-let used_constructors :
-    (string * Location.t * string, constructor_usage -> unit) Hashtbl.t =
-  Hashtbl.create 16
+let used_constructors_key =
+  Request_local.new_key (fun () ->
+      (Hashtbl.create 16
+        : (string * Location.t * string, constructor_usage -> unit) Hashtbl.t))
+let used_constructors () = Domain.DLS.get used_constructors_key
 
-let prefixed_sg = Hashtbl.create 113
+let prefixed_sg_key = Request_local.new_key (fun () -> Hashtbl.create 113)
+let prefixed_sg () = Domain.DLS.get prefixed_sg_key
 
 type error =
   | Illegal_renaming of string * string * string
@@ -64,7 +72,7 @@ exception Error of error
 
 let error err = raise (Error err)
 
-module EnvLazy : sig
+module Env_lazy : sig
   type ('a, 'b) t
 
   type log
@@ -137,7 +145,7 @@ end = struct
     loop !log
 end
 
-module PathMap = Map.Make (Path)
+module Path_map = Map.Make (Path)
 
 type summary =
   | Env_empty
@@ -148,10 +156,10 @@ type summary =
   | Env_modtype of summary * Ident.t * modtype_declaration
   | Env_open of summary * Path.t
   | Env_functor_arg of summary * Ident.t
-  | Env_constraints of summary * type_declaration PathMap.t
+  | Env_constraints of summary * type_declaration Path_map.t
   | Env_copy_types of summary * string list
 
-module TycompTbl = struct
+module Tycomp_tbl = struct
   (** This module is used to store components of types (i.e. labels
         and constructors).  We keep a representation of each nested
         "open" and the set of local bindings between each of them. *)
@@ -226,25 +234,9 @@ module TycompTbl = struct
       |> Tbl.fold (fun _name -> List.fold_right (fun desc -> f desc)) components
       |> fold_name f next
     | None -> acc
-
-  let rec local_keys tbl acc =
-    let acc = Ident.fold_all (fun k _ accu -> k :: accu) tbl.current acc in
-    match tbl.opened with
-    | Some o -> local_keys o.next acc
-    | None -> acc
-
-  let diff_keys is_local tbl1 tbl2 =
-    let keys2 = local_keys tbl2 [] in
-    Ext_list.filter keys2 (fun id ->
-        is_local (find_same id tbl2)
-        &&
-        try
-          ignore (find_same id tbl1);
-          false
-        with Not_found -> true)
 end
 
-module IdTbl = struct
+module Id_tbl = struct
   (** This module is used to store all kinds of components except
         (labels and constructors) in environments.  We keep a
         representation of each nested "open" and the set of local
@@ -357,12 +349,6 @@ module IdTbl = struct
       |> fold_name f next
     | None -> acc
 
-  let rec local_keys tbl acc =
-    let acc = Ident.fold_all (fun k _ accu -> k :: accu) tbl.current acc in
-    match tbl.opened with
-    | Some o -> local_keys o.next acc
-    | None -> acc
-
   let rec iter f tbl =
     Ident.iter (fun id desc -> f id (Pident id, desc)) tbl.current;
     match tbl.opened with
@@ -373,14 +359,6 @@ module IdTbl = struct
         components;
       iter f next
     | None -> ()
-
-  let diff_keys tbl1 tbl2 =
-    let keys2 = local_keys tbl2 [] in
-    Ext_list.filter keys2 (fun id ->
-        try
-          ignore (find_same id tbl1);
-          false
-        with Not_found -> true)
 end
 
 type type_descriptions = constructor_description list * label_description list
@@ -389,17 +367,18 @@ let in_signature_flag = 0x01
 let implicit_coercion_flag = 0x02
 
 type t = {
-  values: value_description IdTbl.t;
-  constrs: constructor_description TycompTbl.t;
-  labels: label_description TycompTbl.t;
-  types: (type_declaration * type_descriptions) IdTbl.t;
-  modules: (Subst.t * module_declaration, module_declaration) EnvLazy.t IdTbl.t;
-  modtypes: modtype_declaration IdTbl.t;
-  components: module_components IdTbl.t;
+  values: value_description Id_tbl.t;
+  constrs: constructor_description Tycomp_tbl.t;
+  labels: label_description Tycomp_tbl.t;
+  types: (type_declaration * type_descriptions) Id_tbl.t;
+  modules:
+    (Subst.t * module_declaration, module_declaration) Env_lazy.t Id_tbl.t;
+  modtypes: modtype_declaration Id_tbl.t;
+  components: module_components Id_tbl.t;
   functor_args: unit Ident.tbl;
   summary: summary;
-  local_constraints: type_declaration PathMap.t;
-  gadt_instances: (int * TypeSet.t ref) list;
+  local_constraints: type_declaration Path_map.t;
+  gadt_instances: (int * Type_set.t ref) list;
   flags: int;
 }
 
@@ -409,7 +388,7 @@ and module_components = {
   comps:
     ( t * Subst.t * Path.t * Types.module_type,
       module_components_repr option )
-    EnvLazy.t;
+    Env_lazy.t;
 }
 
 and module_components_repr =
@@ -424,27 +403,19 @@ and structure_components = {
   mutable comp_labels: (string, label_description list) Tbl.t;
   mutable comp_types: (type_declaration * type_descriptions) comp_tbl;
   mutable comp_modules:
-    (Subst.t * module_declaration, module_declaration) EnvLazy.t comp_tbl;
+    (Subst.t * module_declaration, module_declaration) Env_lazy.t comp_tbl;
   mutable comp_modtypes: modtype_declaration comp_tbl;
   mutable comp_components: module_components comp_tbl; (* warning -69*)
 }
 
 and functor_components = {
   fcomp_param: Ident.t; (* Formal parameter *)
-  fcomp_arg: module_type option; (* Argument signature *)
   fcomp_res: module_type; (* Result signature *)
   fcomp_cache: (Path.t, module_components) Hashtbl.t; (* For memoization *)
   fcomp_subst_cache: (Path.t, module_type) Hashtbl.t;
 }
 
-let copy_local ~from env =
-  {
-    env with
-    local_constraints = from.local_constraints;
-    gadt_instances = from.gadt_instances;
-    flags = from.flags;
-  }
-
+(* Ctype installs this once during module initialization. Requests only read it. *)
 let same_constr = ref (fun _ _ _ -> assert false)
 
 (* Helper to decide whether to report an identifier shadowing
@@ -478,15 +449,15 @@ let subst_modtype_maker (subst, md) =
 
 let empty =
   {
-    values = IdTbl.empty;
-    constrs = TycompTbl.empty;
-    labels = TycompTbl.empty;
-    types = IdTbl.empty;
-    modules = IdTbl.empty;
-    modtypes = IdTbl.empty;
-    components = IdTbl.empty;
+    values = Id_tbl.empty;
+    constrs = Tycomp_tbl.empty;
+    labels = Tycomp_tbl.empty;
+    types = Id_tbl.empty;
+    modules = Id_tbl.empty;
+    modtypes = Id_tbl.empty;
+    components = Id_tbl.empty;
     summary = Env_empty;
-    local_constraints = PathMap.empty;
+    local_constraints = Path_map.empty;
     gadt_instances = [];
     flags = 0;
     functor_args = Ident.empty;
@@ -505,33 +476,22 @@ let implicit_coercion env =
 let is_in_signature env = env.flags land in_signature_flag <> 0
 let is_implicit_coercion env = env.flags land implicit_coercion_flag <> 0
 
-let is_ident = function
-  | Pident _ -> true
-  | Pdot _ | Papply _ -> false
+type can_load_cmis = Can_load_cmis | Cannot_load_cmis of Env_lazy.log
 
-let is_local_ext = function
-  | {cstr_tag = Cstr_extension p} -> is_ident p
-  | _ -> false
-
-let diff env1 env2 =
-  IdTbl.diff_keys env1.values env2.values
-  @ TycompTbl.diff_keys is_local_ext env1.constrs env2.constrs
-  @ IdTbl.diff_keys env1.modules env2.modules
-
-type can_load_cmis = Can_load_cmis | Cannot_load_cmis of EnvLazy.log
-
-let can_load_cmis = ref Can_load_cmis
+let can_load_cmis_key = Request_local.new_key (fun () -> ref Can_load_cmis)
+let can_load_cmis () = Domain.DLS.get can_load_cmis_key
 
 let without_cmis f x =
-  let log = EnvLazy.log () in
+  let log = Env_lazy.log () in
   let res =
     Misc.(
-      protect_refs [R (can_load_cmis, Cannot_load_cmis log)] (fun () -> f x))
+      protect_refs [R (can_load_cmis (), Cannot_load_cmis log)] (fun () -> f x))
   in
-  EnvLazy.backtrack log;
+  Env_lazy.backtrack log;
   res
 
-(* Forward declarations *)
+(* Forward declarations installed below during module initialization. They are
+   shared read-only once compilation requests can run. *)
 
 let components_of_module' =
   ref
@@ -565,10 +525,10 @@ let strengthen =
 let md md_type = {md_type; md_attributes = []; md_loc = Location.none}
 
 let get_components_opt c =
-  match !can_load_cmis with
-  | Can_load_cmis -> EnvLazy.force !components_of_module_maker' c.comps
+  match !(can_load_cmis ()) with
+  | Can_load_cmis -> Env_lazy.force !components_of_module_maker' c.comps
   | Cannot_load_cmis log ->
-    EnvLazy.force_logged log !components_of_module_maker' c.comps
+    Env_lazy.force_logged log !components_of_module_maker' c.comps
 
 let empty_structure =
   Structure_comps
@@ -590,7 +550,8 @@ let get_components c =
 (* The name of the compilation unit currently compiled.
    "" if outside a compilation unit. *)
 
-let current_unit = ref ""
+let current_unit_key = Request_local.new_key (fun () -> ref "")
+let current_unit () = Domain.DLS.get current_unit_key
 
 (* Persistent structure descriptions *)
 
@@ -600,29 +561,31 @@ type pers_struct = {
   ps_comps: module_components;
   ps_crcs: (string * Digest.t option) list;
   ps_filename: string;
-  ps_flags: pers_flags list;
 }
-[@@warning "-69"]
 
-let persistent_structures =
-  (Hashtbl.create 17 : (string, pers_struct option) Hashtbl.t)
+let persistent_structures_key =
+  Request_local.new_key (fun () ->
+      (Hashtbl.create 17 : (string, pers_struct option) Hashtbl.t))
+let persistent_structures () = Domain.DLS.get persistent_structures_key
 
 (* Consistency between persistent structures *)
 
-let crc_units = Consistbl.create ()
+let crc_units_key = Request_local.new_key Consistbl.create
+let crc_units () = Domain.DLS.get crc_units_key
 
-module StringSet = Set.Make (struct
+module String_set = Set.Make (struct
   type t = string
   let compare = String.compare
 end)
 
-let imported_units = ref StringSet.empty
+let imported_units_key = Request_local.new_key (fun () -> ref String_set.empty)
+let imported_units () = Domain.DLS.get imported_units_key
 
-let add_import s = imported_units := StringSet.add s !imported_units
+let add_import s = imported_units () := String_set.add s !(imported_units ())
 
 let clear_imports () =
-  Consistbl.clear crc_units;
-  imported_units := StringSet.empty
+  Consistbl.clear (crc_units ());
+  imported_units () := String_set.empty
 
 let check_consistency ps =
   try
@@ -632,7 +595,7 @@ let check_consistency ps =
         | None -> ()
         | Some crc ->
           add_import name;
-          Consistbl.check crc_units name crc ps.ps_filename)
+          Consistbl.check (crc_units ()) name crc ps.ps_filename)
       ps.ps_crcs
   with Consistbl.Inconsistency (name, source, auth) ->
     error (Inconsistent_import (name, auth, source))
@@ -641,16 +604,19 @@ let check_consistency ps =
 
 let save_pers_struct crc ps =
   let modname = ps.ps_name in
-  Hashtbl.add persistent_structures modname (Some ps);
-  Consistbl.set crc_units modname crc ps.ps_filename;
+  Hashtbl.add (persistent_structures ()) modname (Some ps);
+  Consistbl.set (crc_units ()) modname crc ps.ps_filename;
   add_import modname
 
 module Persistent_signature = struct
   type t = {filename: string; cmi: Cmi_format.cmi_infos}
 
+  (* Bs_conditional_initial installs the native loader once at startup. *)
   let load =
     ref (fun ~unit_name ->
-        match find_in_path_uncap !load_path (unit_name ^ ".cmi") with
+        match
+          find_in_path_uncap (Config.get_load_path ()) (unit_name ^ ".cmi")
+        with
         | filename -> Some {filename; cmi = read_cmi filename}
         | exception Not_found -> None)
 end
@@ -678,13 +644,12 @@ let acknowledge_pers_struct check modname {Persistent_signature.filename; cmi} =
       ps_comps = comps;
       ps_crcs = crcs;
       ps_filename = filename;
-      ps_flags = flags;
     }
   in
   if ps.ps_name <> modname then
     error (Illegal_renaming (modname, ps.ps_name, filename));
   if check then check_consistency ps;
-  Hashtbl.add persistent_structures modname (Some ps);
+  Hashtbl.add (persistent_structures ()) modname (Some ps);
   ps
 
 let read_pers_struct check modname filename =
@@ -694,18 +659,18 @@ let read_pers_struct check modname filename =
 
 let find_pers_struct check name =
   if name = "*predef*" then raise Not_found;
-  match Hashtbl.find persistent_structures name with
+  match Hashtbl.find (persistent_structures ()) name with
   | Some ps -> ps
   | None -> raise Not_found
   | exception Not_found -> (
-    match !can_load_cmis with
+    match !(can_load_cmis ()) with
     | Cannot_load_cmis _ -> raise Not_found
     | Can_load_cmis ->
       let ps =
         match !Persistent_signature.load ~unit_name:name with
         | Some ps -> ps
         | None ->
-          Hashtbl.add persistent_structures name None;
+          Hashtbl.add (persistent_structures ()) name None;
           raise Not_found
       in
       add_import name;
@@ -740,7 +705,7 @@ let read_pers_struct modname filename = read_pers_struct true modname filename
 let find_pers_struct name = find_pers_struct true name
 
 let check_pers_struct name =
-  if not (Hashtbl.mem persistent_structures name) then (
+  if not (Hashtbl.mem (persistent_structures ()) name) then (
     (* PR#6843: record the weak dependency ([add_import]) regardless of
        whether the check succeeds, to help make builds more
        deterministic. *)
@@ -749,41 +714,41 @@ let check_pers_struct name =
       Delayed_checks.add_delayed_check (fun () -> check_pers_struct name))
 
 let reset_cache () =
-  current_unit := "";
-  Hashtbl.clear persistent_structures;
+  current_unit () := "";
+  Hashtbl.clear (persistent_structures ());
   clear_imports ();
-  Hashtbl.clear value_declarations;
-  Hashtbl.clear type_declarations;
-  Hashtbl.clear module_declarations;
-  Hashtbl.clear used_constructors;
-  Hashtbl.clear prefixed_sg
+  Hashtbl.clear (value_declarations ());
+  Hashtbl.clear (type_declarations ());
+  Hashtbl.clear (module_declarations ());
+  Hashtbl.clear (used_constructors ());
+  Hashtbl.clear (prefixed_sg ())
 
 let reset_cache_toplevel () =
   (* Delete 'missing cmi' entries from the cache. *)
   let l =
     Hashtbl.fold
       (fun name r acc -> if r = None then name :: acc else acc)
-      persistent_structures []
+      (persistent_structures ()) []
   in
-  List.iter (Hashtbl.remove persistent_structures) l;
-  Hashtbl.clear value_declarations;
-  Hashtbl.clear type_declarations;
-  Hashtbl.clear module_declarations;
-  Hashtbl.clear used_constructors;
-  Hashtbl.clear prefixed_sg
+  List.iter (Hashtbl.remove (persistent_structures ())) l;
+  Hashtbl.clear (value_declarations ());
+  Hashtbl.clear (type_declarations ());
+  Hashtbl.clear (module_declarations ());
+  Hashtbl.clear (used_constructors ());
+  Hashtbl.clear (prefixed_sg ())
 
-let set_unit_name name = current_unit := name
+let set_unit_name name = current_unit () := name
 
-let get_unit_name () = !current_unit
+let get_unit_name () = !(current_unit ())
 
 (* Lookup by identifier *)
 
 let rec find_module_descr path env =
   match path with
   | Pident id -> (
-    try IdTbl.find_same id env.components
+    try Id_tbl.find_same id env.components
     with Not_found ->
-      if Ident.persistent id && not (Ident.name id = !current_unit) then
+      if Ident.persistent id && not (Ident.name id = !(current_unit ())) then
         (find_pers_struct (Ident.name id)).ps_comps
       else raise Not_found)
   | Pdot (p, s, _pos) -> (
@@ -799,7 +764,7 @@ let rec find_module_descr path env =
 
 let find proj1 proj2 path env =
   match path with
-  | Pident id -> IdTbl.find_same id (proj1 env)
+  | Pident id -> Id_tbl.find_same id (proj1 env)
   | Pdot (p, s, _pos) -> (
     match get_components (find_module_descr p env) with
     | Structure_comps c ->
@@ -822,7 +787,7 @@ let type_of_cstr path = function
 let find_type_full path env =
   match Path.constructor_typath path with
   | Regular p -> (
-    try (PathMap.find p env.local_constraints, ([], []))
+    try (Path_map.find p env.local_constraints, ([], []))
     with Not_found -> find_type_full p env)
   | Cstr (ty_path, s) ->
     let _, (cstrs, _) =
@@ -835,7 +800,7 @@ let find_type_full path env =
     type_of_cstr path cstr
   | LocalExt id ->
     let cstr =
-      try TycompTbl.find_same id env.constrs with Not_found -> assert false
+      try Tycomp_tbl.find_same id env.constrs with Not_found -> assert false
     in
     type_of_cstr path cstr
   | Ext (mod_path, s) -> (
@@ -851,7 +816,7 @@ let find_type_full path env =
       Ext_list.filter
         (try Tbl.find_str s comps.comp_constrs with Not_found -> assert false)
         (function
-          | {cstr_tag = Cstr_extension _} -> true
+          | {cstr_kind = Extension_constructor _} -> true
           | _ -> false)
     in
 
@@ -866,10 +831,10 @@ let find_module ~alias path env =
   match path with
   | Pident id -> (
     try
-      let data = IdTbl.find_same id env.modules in
-      EnvLazy.force subst_modtype_maker data
+      let data = Id_tbl.find_same id env.modules in
+      Env_lazy.force subst_modtype_maker data
     with Not_found ->
-      if Ident.persistent id && not (Ident.name id = !current_unit) then
+      if Ident.persistent id && not (Ident.name id = !(current_unit ())) then
         let ps = find_pers_struct (Ident.name id) in
         md (Mty_signature (Lazy.force ps.ps_sig))
       else raise Not_found)
@@ -877,7 +842,7 @@ let find_module ~alias path env =
     match get_components (find_module_descr p env) with
     | Structure_comps c ->
       let data, _pos = Tbl.find_str s c.comp_modules in
-      EnvLazy.force subst_modtype_maker data
+      Env_lazy.force subst_modtype_maker data
     | Functor_comps _ -> raise Not_found)
   | Papply (p1, p2) -> (
     let desc1 = find_module_descr p1 env in
@@ -995,14 +960,15 @@ let report_deprecated ?loc p deprecated =
 
 let mark_module_used env name loc =
   if not (is_implicit_coercion env) then
-    try Hashtbl.find module_declarations (name, loc) () with Not_found -> ()
+    try Hashtbl.find (module_declarations ()) (name, loc) ()
+    with Not_found -> ()
 
 let rec lookup_module_descr_aux ?loc lid env =
   match lid with
   | Lident s -> (
-    try IdTbl.find_name s env.components
+    try Id_tbl.find_name s env.components
     with Not_found ->
-      if s = !current_unit then raise Not_found;
+      if s = !(current_unit ()) then raise Not_found;
       let ps = find_pers_struct s in
       (Pident (Ident.create_persistent s), ps.ps_comps))
   | Ldot (l, s) -> (
@@ -1012,20 +978,6 @@ let rec lookup_module_descr_aux ?loc lid env =
       let descr, pos = Tbl.find_str s c.comp_components in
       (Pdot (p, s, pos), descr)
     | Functor_comps _ -> raise Not_found)
-  | Lapply (l1, l2) -> (
-    let p1, desc1 = lookup_module_descr ?loc l1 env in
-    let p2 = lookup_module ~load:true ?loc l2 env in
-    let {md_type = mty2} = find_module p2 env in
-    match get_components desc1 with
-    | Functor_comps f ->
-      let loc =
-        match loc with
-        | Some l -> l
-        | None -> Location.none
-      in
-      Misc.may (!check_modtype_inclusion ~loc env mty2 p2) f.fcomp_arg;
-      (Papply (p1, p2), !components_of_functor_appl' f env p1 p2)
-    | Structure_comps _ -> raise Not_found)
 
 and lookup_module_descr ?loc lid env =
   let ((p, comps) as res) = lookup_module_descr_aux ?loc lid env in
@@ -1037,9 +989,9 @@ and lookup_module ~load ?loc lid env : Path.t =
   match lid with
   | Lident s -> (
     try
-      let p, data = IdTbl.find_name s env.modules in
+      let p, data = Id_tbl.find_name s env.modules in
       let {md_loc; md_attributes; md_type} =
-        EnvLazy.force subst_modtype_maker data
+        Env_lazy.force subst_modtype_maker data
       in
       mark_module_used env s md_loc;
       (match md_type with
@@ -1047,16 +999,19 @@ and lookup_module ~load ?loc lid env : Path.t =
         (* see #5965 *)
         raise Recmodule
       | Mty_alias (_, Path.Pident id) ->
-        if (not !Clflags.transparent_modules) && Ident.persistent id then
-          find_pers_struct (Ident.name id) |> ignore
+        if
+          (not !((Clflags.current ()).transparent_modules))
+          && Ident.persistent id
+        then find_pers_struct (Ident.name id) |> ignore
       | _ -> ());
       report_deprecated ?loc p
         (Builtin_attributes.deprecated_of_attrs md_attributes);
       p
     with Not_found ->
-      if s = !current_unit then raise Not_found;
+      if s = !(current_unit ()) then raise Not_found;
       let p = Pident (Ident.create_persistent s) in
-      (if !Clflags.transparent_modules && not load then check_pers_struct s
+      (if !((Clflags.current ()).transparent_modules) && not load then
+         check_pers_struct s
        else
          let ps = find_pers_struct s in
          report_deprecated ?loc p ps.ps_comps.deprecated);
@@ -1072,25 +1027,10 @@ and lookup_module ~load ?loc lid env : Path.t =
       report_deprecated ?loc p comps.deprecated;
       p
     | Functor_comps _ -> raise Not_found)
-  | Lapply (l1, l2) -> (
-    let p1, desc1 = lookup_module_descr ?loc l1 env in
-    let p2 = lookup_module ~load:true ?loc l2 env in
-    let {md_type = mty2} = find_module p2 env in
-    let p = Papply (p1, p2) in
-    match get_components desc1 with
-    | Functor_comps f ->
-      let loc =
-        match loc with
-        | Some l -> l
-        | None -> Location.none
-      in
-      Misc.may (!check_modtype_inclusion ~loc env mty2 p2) f.fcomp_arg;
-      p
-    | Structure_comps _ -> raise Not_found)
 
 let lookup proj1 proj2 ?loc lid env =
   match lid with
-  | Lident s -> IdTbl.find_name s (proj1 env)
+  | Lident s -> Id_tbl.find_name s (proj1 env)
   | Ldot (l, s) -> (
     let p, desc = lookup_module_descr ?loc l env in
     match get_components desc with
@@ -1098,12 +1038,11 @@ let lookup proj1 proj2 ?loc lid env =
       let data, pos = Tbl.find_str s (proj2 c) in
       (Pdot (p, s, pos), data)
     | Functor_comps _ -> raise Not_found)
-  | Lapply _ -> raise Not_found
 
 let lookup_all_simple proj1 proj2 shadow ?loc lid env =
   match lid with
   | Lident s ->
-    let xl = TycompTbl.find_all s (proj1 env) in
+    let xl = Tycomp_tbl.find_all s (proj1 env) in
     let rec do_shadow = function
       | [] -> []
       | (x, f) :: xs ->
@@ -1118,13 +1057,12 @@ let lookup_all_simple proj1 proj2 shadow ?loc lid env =
       let comps = try Tbl.find_str s (proj2 c) with Not_found -> [] in
       List.map (fun data -> (data, fun () -> ())) comps
     | Functor_comps _ -> raise Not_found)
-  | Lapply _ -> raise Not_found
 
-let has_local_constraints env = not (PathMap.is_empty env.local_constraints)
+let has_local_constraints env = not (Path_map.is_empty env.local_constraints)
 
 let cstr_shadow cstr1 cstr2 =
-  match (cstr1.cstr_tag, cstr2.cstr_tag) with
-  | Cstr_extension _, Cstr_extension _ -> true
+  match (cstr1.cstr_kind, cstr2.cstr_kind) with
+  | Extension_constructor _, Extension_constructor _ -> true
   | _ -> false
 
 let lbl_shadow _lbl1 _lbl2 = false
@@ -1149,43 +1087,43 @@ let copy_types l env =
     {desc with val_type = Subst.type_expr Subst.identity desc.val_type}
   in
   let values =
-    List.fold_left (fun env s -> IdTbl.update s f env) env.values l
+    List.fold_left (fun env s -> Id_tbl.update s f env) env.values l
   in
   {env with values; summary = Env_copy_types (env.summary, l)}
 
 let mark_value_used env name vd =
   if not (is_implicit_coercion env) then
-    try Hashtbl.find value_declarations (name, vd.val_loc) ()
+    try Hashtbl.find (value_declarations ()) (name, vd.val_loc) ()
     with Not_found -> ()
 
 let mark_type_used env name vd =
   if not (is_implicit_coercion env) then
-    try Hashtbl.find type_declarations (name, vd.type_loc) ()
+    try Hashtbl.find (type_declarations ()) (name, vd.type_loc) ()
     with Not_found -> ()
 
 let mark_constructor_used usage env name vd constr =
   if not (is_implicit_coercion env) then
-    try Hashtbl.find used_constructors (name, vd.type_loc, constr) usage
+    try Hashtbl.find (used_constructors ()) (name, vd.type_loc, constr) usage
     with Not_found -> ()
 
 let mark_extension_used usage env ext name =
   if not (is_implicit_coercion env) then
     let ty_name = Path.last ext.ext_type_path in
-    try Hashtbl.find used_constructors (ty_name, ext.ext_loc, name) usage
+    try Hashtbl.find (used_constructors ()) (ty_name, ext.ext_loc, name) usage
     with Not_found -> ()
 
 let set_value_used_callback name vd callback =
   let key = (name, vd.val_loc) in
   try
-    let old = Hashtbl.find value_declarations key in
-    Hashtbl.replace value_declarations key (fun () ->
+    let old = Hashtbl.find (value_declarations ()) key in
+    Hashtbl.replace (value_declarations ()) key (fun () ->
         old ();
         callback ())
     (* this is to support cases like:
              let x = let x = 1 in x in x
        where the two declarations have the same location
        (e.g. resulting from Camlp4 expansion of grammar entries) *)
-  with Not_found -> Hashtbl.add value_declarations key callback
+  with Not_found -> Hashtbl.add (value_declarations ()) key callback
 
 let set_type_used_callback name td callback =
   let loc = td.type_loc in
@@ -1193,9 +1131,10 @@ let set_type_used_callback name td callback =
   else
     let key = (name, loc) in
     let old =
-      try Hashtbl.find type_declarations key with Not_found -> assert false
+      try Hashtbl.find (type_declarations ()) key
+      with Not_found -> assert false
     in
-    Hashtbl.replace type_declarations key (fun () -> callback old)
+    Hashtbl.replace (type_declarations ()) key (fun () -> callback old)
 
 let lookup_value ?loc lid env =
   let ((_, desc) as r) = lookup_value ?loc lid env in
@@ -1242,11 +1181,12 @@ let lookup_all_constructors ?loc lid env =
 
 let mark_constructor usage env name desc =
   if not (is_implicit_coercion env) then
-    match desc.cstr_tag with
-    | Cstr_extension _ -> (
+    match desc.cstr_kind with
+    | Extension_constructor _ -> (
       let ty_path = ty_path desc.cstr_res in
       let ty_name = Path.last ty_path in
-      try Hashtbl.find used_constructors (ty_name, desc.cstr_loc, name) usage
+      try
+        Hashtbl.find (used_constructors ()) (ty_name, desc.cstr_loc, name) usage
       with Not_found -> ())
     | _ ->
       let ty_path = ty_path desc.cstr_res in
@@ -1255,14 +1195,6 @@ let mark_constructor usage env name desc =
       in
       let ty_name = Path.last ty_path in
       mark_constructor_used usage env ty_name ty_decl name
-
-let lookup_label ?loc lid env =
-  match lookup_all_labels ?loc lid env with
-  | [] -> raise Not_found
-  | (desc, use) :: _ ->
-    mark_type_path env (ty_path desc.lbl_res);
-    use ();
-    desc
 
 let lookup_all_labels ?loc lid env =
   try
@@ -1278,13 +1210,14 @@ let lookup_all_labels ?loc lid env =
    not yet evaluated structures) *)
 
 type iter_cont = unit -> unit
-let iter_env_cont = ref []
+let iter_env_cont_key = Request_local.new_key (fun () -> ref [])
+let iter_env_cont () = Domain.DLS.get iter_env_cont_key
 
 let rec scrape_alias_for_visit env mty =
   match mty with
   | Mty_alias (_, Pident id)
     when Ident.persistent id
-         && not (Hashtbl.mem persistent_structures (Ident.name id)) ->
+         && not (Hashtbl.mem (persistent_structures ()) (Ident.name id)) ->
     false
   | Mty_alias (_, path) -> (
     (* PR#6600: find_module may raise Not_found *)
@@ -1293,11 +1226,11 @@ let rec scrape_alias_for_visit env mty =
   | _ -> true
 
 let iter_env proj1 proj2 f env () =
-  IdTbl.iter (fun id x -> f (Pident id) x) (proj1 env);
+  Id_tbl.iter (fun id x -> f (Pident id) x) (proj1 env);
   let rec iter_components path path' mcomps =
     let cont () =
       let visit =
-        match EnvLazy.get_arg mcomps.comps with
+        match Env_lazy.get_arg mcomps.comps with
         | None -> true
         | Some (env, _sub, _path, mty) -> scrape_alias_for_visit env mty
       in
@@ -1314,7 +1247,7 @@ let iter_env proj1 proj2 f env () =
             comps.comp_components
         | Functor_comps _ -> ()
     in
-    iter_env_cont := (path, cont) :: !iter_env_cont
+    iter_env_cont () := (path, cont) :: !(iter_env_cont ())
   in
   Hashtbl.iter
     (fun s pso ->
@@ -1323,16 +1256,16 @@ let iter_env proj1 proj2 f env () =
       | Some ps ->
         let id = Pident (Ident.create_persistent s) in
         iter_components id id ps.ps_comps)
-    persistent_structures;
-  IdTbl.iter
+    (persistent_structures ());
+  Id_tbl.iter
     (fun id (path, comps) -> iter_components (Pident id) path comps)
     env.components
 
 let run_iter_cont l =
-  iter_env_cont := [];
+  iter_env_cont () := [];
   List.iter (fun c -> c ()) l;
-  let cont = List.rev !iter_env_cont in
-  iter_env_cont := [];
+  let cont = List.rev !(iter_env_cont ()) in
+  iter_env_cont () := [];
   cont
 
 let iter_types f = iter_env (fun env -> env.types) (fun sc -> sc.comp_types) f
@@ -1344,7 +1277,7 @@ let used_persistent () =
   let r = ref Concr.empty in
   Hashtbl.iter
     (fun s pso -> if pso != None then r := Concr.add s !r)
-    persistent_structures;
+    (persistent_structures ());
   !r
 
 let find_all_comps proj s (p, mcomps) =
@@ -1358,7 +1291,7 @@ let find_all_comps proj s (p, mcomps) =
 
 let rec find_shadowed_comps path env =
   match path with
-  | Pident id -> IdTbl.find_all (Ident.name id) env.components
+  | Pident id -> Id_tbl.find_all (Ident.name id) env.components
   | Pdot (p, s, _) ->
     let l = find_shadowed_comps p env in
     let l' =
@@ -1369,7 +1302,7 @@ let rec find_shadowed_comps path env =
 
 let find_shadowed proj1 proj2 path env =
   match path with
-  | Pident id -> IdTbl.find_all (Ident.name id) (proj1 env)
+  | Pident id -> Id_tbl.find_all (Ident.name id) (proj1 env)
   | Pdot (p, s, _) ->
     let l = find_shadowed_comps p env in
     let l' = List.map (find_all_comps proj2 s) l in
@@ -1386,7 +1319,7 @@ let find_shadowed_types path env =
 (* GADT instance tracking *)
 
 let add_gadt_instance_level lv env =
-  {env with gadt_instances = (lv, ref TypeSet.empty) :: env.gadt_instances}
+  {env with gadt_instances = (lv, ref Type_set.empty) :: env.gadt_instances}
 
 let is_Tlink = function
   | {desc = Tlink _} -> true
@@ -1396,10 +1329,10 @@ let gadt_instance_level env t =
   let rec find_instance = function
     | [] -> None
     | (lv, r) :: rem ->
-      if TypeSet.exists is_Tlink !r then
+      if Type_set.exists is_Tlink !r then
         (* Should we use set_typeset ? *)
-        r := TypeSet.fold (fun ty -> TypeSet.add (repr ty)) !r TypeSet.empty;
-      if TypeSet.mem t !r then Some lv else find_instance rem
+        r := Type_set.fold (fun ty -> Type_set.add (repr ty)) !r Type_set.empty;
+      if Type_set.mem t !r then Some lv else find_instance rem
   in
   find_instance env.gadt_instances
 
@@ -1407,10 +1340,7 @@ let add_gadt_instances env lv tl =
   let r =
     try List.assoc lv env.gadt_instances with Not_found -> assert false
   in
-  (* Format.eprintf "Added";
-     List.iter (fun ty -> Format.eprintf "@ %a" !Btype.print_raw ty) tl;
-     Format.eprintf "@."; *)
-  set_typeset r (List.fold_right TypeSet.add tl !r)
+  set_typeset r (List.fold_right Type_set.add tl !r)
 
 (* Only use this after expand_head! *)
 let add_gadt_instance_chain env lv t =
@@ -1419,9 +1349,8 @@ let add_gadt_instance_chain env lv t =
   in
   let rec add_instance t =
     let t = repr t in
-    if not (TypeSet.mem t !r) then (
-      (* Format.eprintf "@ %a" !Btype.print_raw t; *)
-      set_typeset r (TypeSet.add t !r);
+    if not (Type_set.mem t !r) then (
+      set_typeset r (Type_set.add t !r);
       match t.desc with
       | Tconstr (p, _, memo) -> may add_instance (find_expans Private p !memo)
       | _ -> ())
@@ -1485,16 +1414,14 @@ let rec prefix_idents root pos sub = function
       prefix_idents root pos (Subst.add_modtype id (Mty_ident p) sub) rem
     in
     (p :: pl, final_sub)
-  | Sig_class _ :: _ -> assert false
-  | Sig_class_type _ :: _ -> assert false
 
 let prefix_idents root sub sg =
   if sub = Subst.identity then (
     let sgs =
-      try Hashtbl.find prefixed_sg root
+      try Hashtbl.find (prefixed_sg ()) root
       with Not_found ->
         let sgs = ref [] in
-        Hashtbl.add prefixed_sg root sgs;
+        Hashtbl.add (prefixed_sg ()) root sgs;
         sgs
     in
     try List.assq sg !sgs
@@ -1511,7 +1438,7 @@ let add_to_tbl id decl tbl =
   Tbl.add id (decl :: decls) tbl
 
 let rec components_of_module ~deprecated ~loc env sub path mty =
-  {deprecated; loc; comps = EnvLazy.create (env, sub, path, mty)}
+  {deprecated; loc; comps = Env_lazy.create (env, sub, path, mty)}
 
 and components_of_module_maker (env, sub, path, mty) =
   match scrape_alias env mty with
@@ -1565,7 +1492,7 @@ and components_of_module_maker (env, sub, path, mty) =
           c.comp_constrs <- add_to_tbl (Ident.name id) descr c.comp_constrs;
           incr pos
         | Sig_module (id, md, _) ->
-          let md' = EnvLazy.create (sub, md) in
+          let md' = Env_lazy.create (sub, md) in
           c.comp_modules <- Tbl.add (Ident.name id) (md', !pos) c.comp_modules;
           let deprecated =
             Builtin_attributes.deprecated_of_attrs md.md_attributes
@@ -1582,19 +1509,16 @@ and components_of_module_maker (env, sub, path, mty) =
           let decl' = Subst.modtype_declaration sub decl in
           c.comp_modtypes <-
             Tbl.add (Ident.name id) (decl', nopos) c.comp_modtypes;
-          env := store_modtype id decl !env
-        | Sig_class () -> assert false
-        | Sig_class_type () -> assert false)
+          env := store_modtype id decl !env)
       sg pl;
     Some (Structure_comps c)
-  | Mty_functor (param, ty_arg, ty_res) ->
+  | Mty_functor (param, _ty_arg, ty_res) ->
     Some
       (Functor_comps
          {
            fcomp_param = param;
-           (* fcomp_arg and fcomp_res must be prefixed eagerly, because
-              they are interpreted in the outer environment *)
-           fcomp_arg = may_map (Subst.modtype sub) ty_arg;
+           (* fcomp_res must be prefixed eagerly, because it is interpreted
+              in the outer environment *)
            fcomp_res = Subst.modtype sub ty_res;
            fcomp_cache = Hashtbl.create 17;
            fcomp_subst_cache = Hashtbl.create 17;
@@ -1627,10 +1551,10 @@ and check_value_name name loc =
 
 and store_value ?check id decl env =
   check_value_name (Ident.name id) decl.val_loc;
-  may (fun f -> check_usage decl.val_loc id f value_declarations) check;
+  may (fun f -> check_usage decl.val_loc id f (value_declarations ())) check;
   {
     env with
-    values = IdTbl.add id decl env.values;
+    values = Id_tbl.add id decl env.values;
     summary = Env_value (env.summary, id, decl);
   }
 
@@ -1639,7 +1563,7 @@ and store_type ~check id info env =
   if check then
     check_usage loc id
       (fun s -> Warnings.Unused_type_declaration s)
-      type_declarations;
+      (type_declarations ());
   let path = Pident id in
   let constructors = Datarepr.constructors_of_type path info in
   let labels = Datarepr.labels_of_type path info in
@@ -1654,9 +1578,9 @@ and store_type ~check id info env =
      List.iter
        (fun (_, {cstr_name = c; _}) ->
          let k = (ty, loc, c) in
-         if not (Hashtbl.mem used_constructors k) then (
+         if not (Hashtbl.mem (used_constructors ()) k) then (
            let used = constructor_usages () in
-           Hashtbl.add used_constructors k (add_constructor_usage used);
+           Hashtbl.add (used_constructors ()) k (add_constructor_usage used);
            if not (ty = "" || ty.[0] = '_') then
              Delayed_checks.add_delayed_check (fun () ->
                  if (not (is_in_signature env)) && not used.cu_positive then
@@ -1668,13 +1592,13 @@ and store_type ~check id info env =
     env with
     constrs =
       List.fold_right
-        (fun (id, descr) constrs -> TycompTbl.add id descr constrs)
+        (fun (id, descr) constrs -> Tycomp_tbl.add id descr constrs)
         constructors env.constrs;
     labels =
       List.fold_right
-        (fun (id, descr) labels -> TycompTbl.add id descr labels)
+        (fun (id, descr) labels -> Tycomp_tbl.add id descr labels)
         labels env.labels;
-    types = IdTbl.add id (info, descrs) env.types;
+    types = Id_tbl.add id (info, descrs) env.types;
     summary = Env_type (env.summary, id, info);
   }
 
@@ -1686,7 +1610,7 @@ and store_type_infos id info env =
      computation of label representations. *)
   {
     env with
-    types = IdTbl.add id (info, ([], [])) env.types;
+    types = Id_tbl.add id (info, ([], [])) env.types;
     summary = Env_type (env.summary, id, info);
   }
 
@@ -1700,9 +1624,9 @@ and store_extension ~check id ext env =
      let ty = Path.last ext.ext_type_path in
      let n = Ident.name id in
      let k = (ty, loc, n) in
-     if not (Hashtbl.mem used_constructors k) then (
+     if not (Hashtbl.mem (used_constructors ()) k) then (
        let used = constructor_usages () in
-       Hashtbl.add used_constructors k (add_constructor_usage used);
+       Hashtbl.add (used_constructors ()) k (add_constructor_usage used);
        Delayed_checks.add_delayed_check (fun () ->
            if (not (is_in_signature env)) && not used.cu_positive then
              Location.prerr_warning loc
@@ -1711,21 +1635,23 @@ and store_extension ~check id ext env =
   {
     env with
     constrs =
-      TycompTbl.add id (Datarepr.extension_descr (Pident id) ext) env.constrs;
+      Tycomp_tbl.add id (Datarepr.extension_descr (Pident id) ext) env.constrs;
     summary = Env_extension (env.summary, id, ext);
   }
 
 and store_module ~check id md env =
   let loc = md.md_loc in
   if check then
-    check_usage loc id (fun s -> Warnings.Unused_module s) module_declarations;
+    check_usage loc id
+      (fun s -> Warnings.Unused_module s)
+      (module_declarations ());
 
   let deprecated = Builtin_attributes.deprecated_of_attrs md.md_attributes in
   {
     env with
-    modules = IdTbl.add id (EnvLazy.create (Subst.identity, md)) env.modules;
+    modules = Id_tbl.add id (Env_lazy.create (Subst.identity, md)) env.modules;
     components =
-      IdTbl.add id
+      Id_tbl.add id
         (components_of_module ~deprecated ~loc:md.md_loc env Subst.identity
            (Pident id) md.md_type)
         env.components;
@@ -1735,7 +1661,7 @@ and store_module ~check id md env =
 and store_modtype id info env =
   {
     env with
-    modtypes = IdTbl.add id info env.modtypes;
+    modtypes = Id_tbl.add id info env.modtypes;
     summary = Env_modtype (env.summary, id, info);
   }
 
@@ -1748,8 +1674,8 @@ let components_of_functor_appl f env p1 p2 =
     let sub = Subst.add_module f.fcomp_param p2 Subst.identity in
     let mty = Subst.modtype sub f.fcomp_res in
     let comps =
-      components_of_module ~deprecated:None ~loc:Location.none (*???*)
-        env Subst.identity p mty
+      components_of_module ~deprecated:None ~loc:Location.none (*???*) env
+        Subst.identity p mty
     in
     Hashtbl.add f.fcomp_cache p2 comps;
     comps
@@ -1786,7 +1712,7 @@ let add_module ?arg id mty env =
   add_module_declaration ~check:false ?arg id (md mty) env
 
 let add_local_type path info env =
-  {env with local_constraints = PathMap.add path info env.local_constraints}
+  {env with local_constraints = Path_map.add path info env.local_constraints}
 
 let add_local_constraint path info elv env =
   match info with
@@ -1805,8 +1731,6 @@ let enter store_fun name data env =
 let enter_value ?check = enter (store_value ?check)
 
 and enter_type = enter (store_type ~check:true)
-
-and enter_extension = enter (store_extension ~check:true)
 
 and enter_module_declaration ?arg id md env =
   add_module_declaration ?arg ~check:true id md env
@@ -1828,8 +1752,6 @@ let add_item comp env =
   | Sig_typext (id, ext, _) -> add_extension ~check:false id ext env
   | Sig_module (id, md, _) -> add_module_declaration ~check:false id md env
   | Sig_modtype (id, decl) -> add_modtype id decl env
-  | Sig_class () -> env
-  | Sig_class_type () -> env
 
 let rec add_signature sg env =
   match sg with
@@ -1839,9 +1761,9 @@ let rec add_signature sg env =
 (* Open a signature path *)
 
 let add_components slot root env0 comps =
-  let add_l w comps env0 = TycompTbl.add_open slot w comps env0 in
+  let add_l w comps env0 = Tycomp_tbl.add_open slot w comps env0 in
 
-  let add w comps env0 = IdTbl.add_open slot w root comps env0 in
+  let add w comps env0 = Id_tbl.add_open slot w root comps env0 in
 
   let constrs =
     add_l (fun x -> `Constructor x) comps.comp_constrs env0.constrs
@@ -1878,10 +1800,10 @@ let open_signature slot root env0 =
 
 (* Open a signature from a file *)
 
-let open_signature ?(used_slot = ref false) ?(loc = Location.none)
-    ?(toplevel = false) ovf root env =
+let open_signature ?(used_slot = ref false) ?(loc = Location.none) ovf root env
+    =
   if
-    (not toplevel) && ovf = Asttypes.Fresh
+    ovf = Asttypes.Fresh
     && (not loc.Location.loc_ghost)
     && (Warnings.is_active (Warnings.Unused_open "")
        || Warnings.is_active (Warnings.Open_shadow_identifier ("", ""))
@@ -1918,25 +1840,18 @@ let read_signature modname filename =
 
 (* Return the CRC of the interface of the given compilation unit *)
 
-let crc_of_unit name =
-  let ps = find_pers_struct name in
-  let crco = try List.assoc name ps.ps_crcs with Not_found -> assert false in
-  match crco with
-  | None -> assert false
-  | Some crc -> crc
-
-(* Return the list of imported interfaces with their CRCs *)
-
 let imports () =
-  let dont_record_crc_unit = !Clflags.dont_record_crc_unit in
+  let dont_record_crc_unit = !((Clflags.current ()).dont_record_crc_unit) in
   match dont_record_crc_unit with
-  | None -> Consistbl.extract (StringSet.elements !imported_units) crc_units
+  | None ->
+    Consistbl.extract (String_set.elements !(imported_units ())) (crc_units ())
   | Some x ->
     Consistbl.extract
-      (StringSet.fold
+      (String_set.fold
          (fun m acc -> if m = x then acc else m :: acc)
-         !imported_units [])
-      crc_units
+         !(imported_units ())
+         [])
+      (crc_units ())
 
 (* Save a signature to a file *)
 
@@ -1957,7 +1872,7 @@ let save_signature_with_imports ?check_exists ~deprecated sg modname filename
       {cmi_name = modname; cmi_sign = sg; cmi_crcs = imports; cmi_flags = flags}
     in
     let crc = create_cmi ?check_exists filename cmi in
-    (* Enter signature in persistent table so that imported_unit()
+    (* Enter signature in persistent table so that imports ()
        will also return its crc *)
     let comps =
       components_of_module ~deprecated ~loc:Location.none empty Subst.identity
@@ -1971,7 +1886,6 @@ let save_signature_with_imports ?check_exists ~deprecated sg modname filename
         ps_comps = comps;
         ps_crcs = (cmi.cmi_name, Some crc) :: imports;
         ps_filename = filename;
-        ps_flags = cmi.cmi_flags;
       }
     in
     save_pers_struct crc ps;
@@ -1989,7 +1903,7 @@ let save_signature ?check_exists ~deprecated sg modname filename =
 let find_all proj1 proj2 f lid env acc =
   match lid with
   | None ->
-    IdTbl.fold_name
+    Id_tbl.fold_name
       (fun name (p, data) acc -> f name p data acc)
       (proj1 env) acc
   | Some l -> (
@@ -2003,7 +1917,7 @@ let find_all proj1 proj2 f lid env acc =
 
 let find_all_simple_list proj1 proj2 f lid env acc =
   match lid with
-  | None -> TycompTbl.fold_name (fun data acc -> f data acc) (proj1 env) acc
+  | None -> Tycomp_tbl.fold_name (fun data acc -> f data acc) (proj1 env) acc
   | Some l -> (
     let _p, desc = lookup_module_descr l env in
     match get_components desc with
@@ -2020,9 +1934,9 @@ let fold_modules f lid env acc =
   match lid with
   | None ->
     let acc =
-      IdTbl.fold_name
+      Id_tbl.fold_name
         (fun name (p, data) acc ->
-          let data = EnvLazy.force subst_modtype_maker data in
+          let data = Env_lazy.force subst_modtype_maker data in
           f name p data acc)
         env.modules acc
     in
@@ -2035,14 +1949,14 @@ let fold_modules f lid env acc =
             (Pident (Ident.create_persistent name))
             (md (Mty_signature (Lazy.force ps.ps_sig)))
             acc)
-      persistent_structures acc
+      (persistent_structures ()) acc
   | Some l -> (
     let p, desc = lookup_module_descr l env in
     match get_components desc with
     | Structure_comps c ->
       Tbl.fold
         (fun s (data, pos) acc ->
-          f s (Pdot (p, s, pos)) (EnvLazy.force subst_modtype_maker data) acc)
+          f s (Pdot (p, s, pos)) (Env_lazy.force subst_modtype_maker data) acc)
         c.comp_modules acc
     | Functor_comps _ -> acc)
 
@@ -2061,22 +1975,32 @@ and fold_modtypes f =
   find_all (fun env -> env.modtypes) (fun sc -> sc.comp_modtypes) f
 
 (* Make the initial environment *)
-let initial_safe_string =
+(* The initial environment contains mutable type graphs. Each compiler domain
+   needs its own copy because type instantiation marks source graph nodes. *)
+let create_initial_safe_string () =
   Predef.build_initial_env (add_type ~check:false)
     (add_extension ~check:false)
     empty
 
-(* Return the environment summary *)
+let initial_safe_string_key = Domain.DLS.new_key create_initial_safe_string
 
-let summary env =
-  if PathMap.is_empty env.local_constraints then env.summary
-  else Env_constraints (env.summary, env.local_constraints)
+let initial_safe_string () = Domain.DLS.get initial_safe_string_key
 
-let last_env = ref empty
-let last_reduced_env = ref empty
+let reset_initial_for_request () =
+  Domain.DLS.set initial_safe_string_key (create_initial_safe_string ())
+
+let with_fresh_initial action =
+  let previous = initial_safe_string () in
+  Fun.protect action ~finally:(fun () ->
+      Domain.DLS.set initial_safe_string_key previous)
+
+let last_env_key = Request_local.new_key (fun () -> ref empty)
+let last_env () = Domain.DLS.get last_env_key
+let last_reduced_env_key = Request_local.new_key (fun () -> ref empty)
+let last_reduced_env () = Domain.DLS.get last_reduced_env_key
 
 let keep_only_summary env =
-  if !last_env == env then !last_reduced_env
+  if !(last_env ()) == env then !(last_reduced_env ())
   else
     let new_env =
       {
@@ -2086,15 +2010,9 @@ let keep_only_summary env =
         flags = env.flags;
       }
     in
-    last_env := env;
-    last_reduced_env := new_env;
+    last_env () := env;
+    last_reduced_env () := new_env;
     new_env
-
-let env_of_only_summary env_from_summary env =
-  let new_env = env_from_summary env.summary Subst.identity in
-  {new_env with local_constraints = env.local_constraints; flags = env.flags}
-
-(* Error report *)
 
 open Format
 

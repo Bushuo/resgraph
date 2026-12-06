@@ -1,5 +1,7 @@
 # ResGraph
 
+> Experimental fork for exact ReScript 13.0.0-alpha.7. See [ALPHA7.md](ALPHA7.md) for supported platforms, explicit binding patches, provenance, and artifact-only CI.
+
 Build implementation-first GraphQL servers in ReScript, with first class Relay integration.
 
 - [Check out the docs on getting started](https://zth.github.io/resgraph/docs/getting-started).

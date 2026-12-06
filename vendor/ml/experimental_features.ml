@@ -9,17 +9,22 @@ let from_string (s : string) : feature option =
   | "LetUnwrap" -> Some LetUnwrap
   | _ -> None
 
-module FeatureSet = Set.Make (struct
+module Feature_set = Set.Make (struct
   type t = feature
   let compare = compare
 end)
 
-let enabled_features : FeatureSet.t ref = ref FeatureSet.empty
+(* Feature switches belong to the compiling domain, including nested requests. *)
+let key = Request_local.new_key (fun () -> ref Feature_set.empty)
+let enabled_features () = Domain.DLS.get key
+
 let enable_from_string (s : string) =
   match from_string s with
-  | Some f -> enabled_features := FeatureSet.add f !enabled_features
+  | Some f ->
+    let enabled = enabled_features () in
+    enabled := Feature_set.add f !enabled
   | None -> ()
 
-let reset () = enabled_features := FeatureSet.empty
+let reset () = enabled_features () := Feature_set.empty
 
-let is_enabled (f : feature) = FeatureSet.mem f !enabled_features
+let is_enabled (f : feature) = Feature_set.mem f !(enabled_features ())

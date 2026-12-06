@@ -1,10 +1,12 @@
 type extract_concrete_typedecl =
   Env.t -> Types.type_expr -> Path.t * Path.t * Types.type_declaration
 
-let configured_jsx_module : string option ref = ref None
+(* The JSX module affects type-error suggestions for the active request. *)
+let configured_jsx_module_key = Request_local.new_key (fun () -> ref None)
+let configured_jsx_module () = Domain.DLS.get configured_jsx_module_key
 
 let with_configured_jsx_module s =
-  match !configured_jsx_module with
+  match !(configured_jsx_module ()) with
   | None -> s
   | Some module_name -> module_name ^ "." ^ s
 
@@ -90,7 +92,7 @@ type type_clash_context =
       optional: bool;
     }
   | ArrayValue
-  | MaybeUnwrapOption
+  | TaggedTemplateValue
   | IfCondition
   | AssertCondition
   | IfReturn
@@ -107,33 +109,11 @@ type type_clash_context =
       is_constant: string option;
     }
   | FunctionArgument of {optional: bool; name: string option}
+  | JsxComponent
   | BracedIdent
   | Statement of type_clash_statement
   | ForLoopCondition
   | Await
-
-let context_to_string = function
-  | Some WhileCondition -> "WhileCondition"
-  | Some ForLoopCondition -> "ForLoopCondition"
-  | Some AssertCondition -> "AssertCondition"
-  | Some IfCondition -> "IfCondition"
-  | Some (Statement _) -> "Statement"
-  | Some (MathOperator _) -> "MathOperator"
-  | Some ArrayValue -> "ArrayValue"
-  | Some (SetRecordField _) -> "SetRecordField"
-  | Some (RecordField _) -> "RecordField"
-  | Some MaybeUnwrapOption -> "MaybeUnwrapOption"
-  | Some SwitchReturn -> "SwitchReturn"
-  | Some TryReturn -> "TryReturn"
-  | Some StringConcat -> "StringConcat"
-  | Some (FunctionArgument _) -> "FunctionArgument"
-  | Some ComparisonOperator -> "ComparisonOperator"
-  | Some IfReturn -> "IfReturn"
-  | Some TernaryReturn -> "TernaryReturn"
-  | Some Await -> "Await"
-  | Some BracedIdent -> "BracedIdent"
-  | Some LetUnwrapReturn -> "LetUnwrapReturn"
-  | None -> "None"
 
 let fprintf = Format.fprintf
 
@@ -143,8 +123,10 @@ let error_type_text ppf type_clash_context =
     | Some (Statement FunctionCall) -> "This function call returns:"
     | Some (MathOperator {is_constant = Some _}) -> "This value has type:"
     | Some ArrayValue -> "This array item has type:"
+    | Some TaggedTemplateValue -> "This interpolated value has type:"
     | Some (SetRecordField _) ->
       "You're assigning something to this field that has type:"
+    | Some JsxComponent -> "This JSX tag has type:"
     | _ -> "This has type:"
   in
   fprintf ppf "%s" text
@@ -162,6 +144,7 @@ let error_expected_type_text ppf type_clash_context =
     | None -> ());
 
     fprintf ppf " is expecting:"
+  | Some JsxComponent -> fprintf ppf "But JSX component positions require:"
   | Some ComparisonOperator ->
     fprintf ppf "But it's being compared to something of type:"
   | Some SwitchReturn -> fprintf ppf "But this switch is expected to return:"
@@ -180,6 +163,8 @@ let error_expected_type_text ppf type_clash_context =
   | Some TernaryReturn -> fprintf ppf "But this ternary is expected to return:"
   | Some ArrayValue ->
     fprintf ppf "But this array is expected to have items of type:"
+  | Some TaggedTemplateValue ->
+    fprintf ppf "But this tag expects interpolations of type:"
   | Some (SetRecordField _) -> fprintf ppf "But the record field is of type:"
   | Some
       (RecordField {field_name = "children"; jsx = Some {jsx_type = `Fragment}})
@@ -205,8 +190,7 @@ let error_expected_type_text ppf type_clash_context =
     fprintf ppf
       "But you're using @{<info>await@} on this expression, so it is expected \
        to be of type:"
-  | Some MaybeUnwrapOption | Some BracedIdent | None ->
-    fprintf ppf "But it's expected to have type:"
+  | Some BracedIdent | None -> fprintf ppf "But it's expected to have type:"
 
 let is_record_type ~(extract_concrete_typedecl : extract_concrete_typedecl) ~env
     ty =
@@ -224,23 +208,64 @@ let is_variant_type ~(extract_concrete_typedecl : extract_concrete_typedecl)
     | _ -> false
   with _ -> false
 
+let is_jsx_component_type ~env ty =
+  match Ctype.expand_head env ty with
+  | {desc = Tconstr (Pdot (Pident {name = "Jsx"}, "component", _), _, _)} ->
+    true
+  | _ -> false
+
 let get_variant_constructors
     ~(extract_concrete_typedecl : extract_concrete_typedecl) ~env ty =
   match extract_concrete_typedecl env ty with
-  | _, _, {Types.type_kind = Type_variant constructors; _} -> constructors
-  | _ -> []
+  | _, _, {Types.type_kind = Type_variant (constructors, layout_ref); _} ->
+    Some (constructors, Variant_runtime.get_layout layout_ref)
+  | _ -> None
 
 let extract_string_constant text =
   match !Parser.parse_source text with
   | ( [
         {
           Parsetree.pstr_desc =
-            Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string (s, _))}, _);
+            Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string payload)}, _);
         };
       ],
       _ ) ->
-    Some s
+    Some (String_literal.string_semantic payload)
   | _ -> None
+
+let print_object_vs_record_hint ppf ~loc =
+  fprintf ppf
+    "@,\
+     @,\
+     You're passing a @{<error>ReScript object@} where a @{<info>record@} is \
+     expected. Objects are written with quoted keys, and records with unquoted \
+     keys.";
+  let suggested_rewrite =
+    Parser.reprint_expr_at_loc loc ~mapper:(fun exp ->
+        match exp.Parsetree.pexp_desc with
+        | Pexp_object_literal fields ->
+          Some
+            (Ast_helper.Exp.record ~loc:exp.pexp_loc
+               (List.map
+                  (fun ((s : string Asttypes.loc), e) ->
+                    {
+                      Parsetree.lid =
+                        {Asttypes.txt = Longident.Lident s.txt; loc = s.loc};
+                      x = e;
+                      opt = false;
+                    })
+                  fields)
+               None)
+        | _ -> None)
+  in
+  fprintf ppf
+    "@,@,Possible solutions: @,- Rewrite the object to a record%s@{<info>%s@}@,"
+    (match suggested_rewrite with
+    | Some _ -> ", like: "
+    | None -> "")
+    (match suggested_rewrite with
+    | Some rewrite -> rewrite
+    | None -> "")
 
 let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
     (bottom_aliases : (Types.type_expr * Types.type_expr) option) trace
@@ -396,6 +421,17 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
       \  - Remove the @{<info>await@} if this is not expected to be a promise\n\
       \  - Wrap the expression in @{<info>Promise.resolve@} to convert the \
        expression to a promise"
+  | Some JsxComponent, _ ->
+    fprintf ppf
+      "\n\n\
+      \  JSX tags must be React components, not plain functions.\n\n\
+      \  Possible solutions:\n\
+      \  - If this function takes labeled props, annotate it with \
+       @{<info>@react.component@}\n\
+      \  - If this function takes a single props record, annotate it with \
+       @{<info>@react.componentWithProps@}\n\
+      \  - If this is already a valid component-like value, wrap it with \
+       @{<info>React.component(...)@}"
   | Some IfReturn, _ ->
     fprintf ppf
       "\n\n\
@@ -406,14 +442,13 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
       "\n\n\
       \  Ternaries (@{<info>?@} and @{<info>:@}) must return the same type in \
        both branches."
-  | Some MaybeUnwrapOption, _ ->
-    fprintf ppf
-      "\n\n\
-      \  Possible solutions:\n\
-      \  - Unwrap the option to its underlying value using \
-       `yourValue->Option.getOr(someDefaultValue)`"
   | Some ComparisonOperator, _ ->
     fprintf ppf "\n\n  You can only compare things of the same type."
+  | Some ArrayValue, Some ({desc = Tobject _}, ({Types.desc = Tconstr _} as t1))
+    when is_record_type ~extract_concrete_typedecl ~env t1 ->
+    (* The array-item mismatch is an object-vs-record confusion; give the
+       specific hint rather than the generic array advice. *)
+    print_object_vs_record_hint ppf ~loc
   | Some ArrayValue, _ ->
     fprintf ppf
       "\n\n\
@@ -423,6 +458,17 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
       \  - Use a tuple, if your array is of fixed length. Tuples can mix types \
        freely, and compiles to a JavaScript array. Example of a tuple: `let \
        myTuple = (10, \"hello\", 15.5, true)"
+  | _, Some ({desc = Tarrow _}, expected)
+    when is_jsx_component_type ~env expected ->
+    fprintf ppf
+      "\n\n\
+      \  A React component is expected here, but this expression is a plain \
+       function.\n\n\
+      \  Possible solutions:\n\
+      \  - Extract it to a component annotated with @{<info>@react.component@} \
+       or @{<info>@react.componentWithProps@}\n\
+      \  - If this is already a valid component-like value, wrap it with \
+       @{<info>React.component(...)@}"
   | _, Some (_, {desc = Tconstr (p2, _, _)}) when Path.same Predef.path_dict p2
     ->
     fprintf ppf
@@ -452,39 +498,7 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
          @{<info>ignore@} via @{<info>expression->ignore@}\n\n"
   | _, Some ({desc = Tobject _}, ({Types.desc = Tconstr _} as t1))
     when is_record_type ~extract_concrete_typedecl ~env t1 ->
-    fprintf ppf
-      "@,\
-       @,\
-       You're passing a @{<error>ReScript object@} where a @{<info>record@} is \
-       expected. Objects are written with quoted keys, and records with \
-       unquoted keys.";
-
-    let suggested_rewrite =
-      Parser.reprint_expr_at_loc loc ~mapper:(fun exp ->
-          match exp.Parsetree.pexp_desc with
-          | Pexp_extension
-              ( {txt = "obj"},
-                PStr
-                  [
-                    {
-                      pstr_desc =
-                        Pstr_eval (({pexp_desc = Pexp_record _} as record), _);
-                    };
-                  ] ) ->
-            Some record
-          | _ -> None)
-    in
-    fprintf ppf
-      "@,\
-       @,\
-       Possible solutions: @,\
-       - Rewrite the object to a record%s@{<info>%s@}@,"
-      (match suggested_rewrite with
-      | Some _ -> ", like: "
-      | None -> "")
-      (match suggested_rewrite with
-      | Some rewrite -> rewrite
-      | None -> "")
+    print_object_vs_record_hint ppf ~loc
   | _, Some ({Types.desc = Tconstr (p1, _, _)}, _)
     when Path.same p1 Predef.path_promise ->
     fprintf ppf "\n\n  - Did you mean to await this promise before using it?\n"
@@ -651,8 +665,15 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
       let reprinted =
         Parser.reprint_expr_at_loc loc ~mapper:(fun exp ->
             match exp.Parsetree.pexp_desc with
-            | Pexp_constant (Pconst_string (s, _)) ->
-              Some {exp with Parsetree.pexp_desc = Pexp_variant (s, None)}
+            | Pexp_constant (Pconst_string payload) ->
+              Some
+                {
+                  exp with
+                  Parsetree.pexp_desc =
+                    Pexp_variant
+                      ( String_literal.string_semantic payload,
+                        {txt = []; loc = exp.pexp_loc} );
+                }
             | _ -> None)
       in
       match (reprinted, List.mem string_value variant_constructors) with
@@ -673,24 +694,24 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
     let target_expr_text = Parser.extract_text_at_loc loc in
     match extract_string_constant target_expr_text with
     | Some string_value -> (
-      let constructors =
-        get_variant_constructors ~extract_concrete_typedecl ~env t2
+      let constructors, layout =
+        Option.get (get_variant_constructors ~extract_concrete_typedecl ~env t2)
       in
       (* Extract runtime representations from constructor declarations *)
       let constructor_mappings =
-        List.filter_map
-          (fun (cd : Types.constructor_declaration) ->
+        List.mapi
+          (fun position (cd : Types.constructor_declaration) ->
             let constructor_name = Ident.name cd.cd_id in
             let runtime_repr =
-              match Ast_untagged_variants.process_tag_type cd.cd_attributes with
-              | Some (String s) -> Some s (* @as("string_value") *)
-              | Some _ -> None (* @as with non-string values *)
-              | None -> Some constructor_name (* No @as, use constructor name *)
+              match Variant_runtime.constructor_tag layout position with
+              | String s -> Some s
+              | Int _ | Float _ | BigInt _ | Bool _ | Null | Undefined -> None
             in
             match runtime_repr with
             | Some repr -> Some (repr, constructor_name)
             | None -> None)
           constructors
+        |> List.filter_map Fun.id
       in
       let matching_constructor =
         List.find_opt
@@ -702,14 +723,14 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
         let reprinted =
           Parser.reprint_expr_at_loc loc ~mapper:(fun exp ->
               match exp.Parsetree.pexp_desc with
-              | Pexp_constant (Pconst_string (_, _)) ->
+              | Pexp_constant (Pconst_string _) ->
                 Some
                   {
                     exp with
                     Parsetree.pexp_desc =
                       Pexp_construct
                         ( {txt = Lident constructor_name; loc = exp.pexp_loc},
-                          None );
+                          {txt = []; loc = exp.pexp_loc} );
                   }
               | _ -> None)
         in
@@ -751,15 +772,28 @@ let print_extra_type_clash_help ~extract_concrete_typedecl ~env loc ppf
         with _ -> false)
       | None -> false
     in
+    (* Name the target type as the message shows it, not its expansion. *)
+    let target_type =
+      match trace with
+      | _ :: (t2_top, _) :: _ -> t2_top
+      | _ -> target_type
+    in
     let target_type_string = Format.asprintf "%a" type_expr target_type in
     let target_expr_text = Parser.extract_text_at_loc loc in
     let suggested_rewrite =
-      match
-        !Parser.parse_source
-          (Printf.sprintf "(%s :> %s)" target_expr_text target_type_string)
-      with
-      | [], _ -> None
-      | structure, comments -> Some (!Parser.reprint_source structure comments)
+      (* The location of an expression leaves out the parentheses around its
+         first or last operand, so the text alone may not be an expression,
+         even when the wrapped text happens to parse. *)
+      match Parser.parse_expr_at_loc loc with
+      | None -> None
+      | Some _ -> (
+        match
+          !Parser.parse_source
+            (Printf.sprintf "(%s :> %s)" target_expr_text target_type_string)
+        with
+        | [], _ -> None
+        | structure, comments ->
+          Some (!Parser.reprint_source structure comments))
     in
 
     (* Suggesting coercion only makes sense for non-constant values. *)
@@ -828,15 +862,6 @@ let type_clash_context_for_function_argument ~label type_clash_context sarg0 =
          })
   | type_clash_context -> type_clash_context
 
-let type_clash_context_maybe_option ty_expected ty_res =
-  match (ty_expected, ty_res) with
-  | ( {Types.desc = Tconstr (expected_path, _, _)},
-      {Types.desc = Tconstr (type_path, _, _)} )
-    when Path.same Predef.path_option type_path
-         && Path.same expected_path Predef.path_option = false ->
-    Some MaybeUnwrapOption
-  | _ -> None
-
 let type_clash_context_in_statement sexp =
   match sexp.Parsetree.pexp_desc with
   | Pexp_apply {transformed_jsx = false} -> Some (Statement FunctionCall)
@@ -880,7 +905,7 @@ let get_jsx_component_props
     ~(extract_concrete_typedecl : extract_concrete_typedecl) env ty p =
   match p with
   | Path.Pdot (Path.Pident {Ident.name = jsx_module_name}, "fragmentProps", _)
-    when Some jsx_module_name = !configured_jsx_module ->
+    when Some jsx_module_name = !(configured_jsx_module ()) ->
     Some {props_record_path = p; fields = []; jsx_type = `Fragment}
   | _ -> (
     (* TODO: handle lowercase components using JSXDOM.domProps *)

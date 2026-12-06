@@ -82,11 +82,11 @@ let newBsPackage ~rootPath =
                          | Json.String s -> Some s
                          | _ -> None)
                      in
-                     Misc.StringMap.add key values acc
+                     Misc.String_map.add key values acc
                    | _ -> acc)
-                 Misc.StringMap.empty
-          | _ -> Misc.StringMap.empty)
-        | None -> Misc.StringMap.empty
+                 Misc.String_map.empty
+          | _ -> Misc.String_map.empty)
+        | None -> Misc.String_map.empty
       in
       let uncurried = uncurried = Some true in
       match libBs with

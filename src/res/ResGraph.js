@@ -3,7 +3,7 @@
 
 let Graphql = require("graphql");
 let Nodecrypto = require("node:crypto");
-let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.js");
+let Primitive_option = require("@rescript/runtime/lib/js/Primitive_option.cjs");
 
 function makeError(message, code) {
   return {
