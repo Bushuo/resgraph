@@ -92,7 +92,7 @@ let rec forTypeSignatureItem ~(env : SharedTypes.Env.t) ~(exported : Exported.t)
                 (* TODO dig *)
                 | _ -> Abstract None)
               | Type_open -> Open
-              | Type_variant constructors ->
+              | Type_variant (constructors, _) ->
                 Variant
                   (constructors
                   |> List.map
@@ -526,10 +526,12 @@ let rec forStructureItem ~(env : SharedTypes.Env.t) ~(exported : Exported.t)
       | Tpat_tuple pats | Tpat_array pats | Tpat_construct (_, _, pats) ->
         pats |> List.iter (fun p -> handlePattern [] p)
       | Tpat_or (p, _, _) -> handlePattern [] p
-      | Tpat_record (items, _) ->
+      | Tpat_record (items, _, _) ->
         items |> List.iter (fun (_, _, p, _) -> handlePattern [] p)
+      | Tpat_dict entries ->
+        entries |> List.iter (fun (entry : Typedtree.dict_pattern_entry) -> handlePattern [] entry.tdp_pattern)
       | Tpat_variant (_, Some p, _) -> handlePattern [] p
-      | Tpat_variant (_, None, _) | Tpat_any | Tpat_constant _ -> ()
+      | Tpat_variant (_, None, _) | Tpat_any | Tpat_constant _ | Tpat_interval _ -> ()
     in
     List.iter
       (fun {Typedtree.vb_pat; vb_attributes} ->
@@ -711,13 +713,9 @@ and scanLetModules ~env (e : Typedtree.expression) =
     in
     List.iter scan_case cases;
     List.iter scan_case exn_cases
-  | Texp_function {case; _} ->
-    let {Typedtree.c_lhs = _; c_guard; c_rhs} = case in
-    (match c_guard with
-    | Some g -> scanLetModules ~env g
-    | None -> ());
-    scanLetModules ~env c_rhs
-  | Texp_try (e, cases) ->
+  | Texp_function {body; _} -> scanLetModules ~env body
+  | Texp_try (e, cases, finally) ->
+    Option.iter (scanLetModules ~env) finally;
     scanLetModules ~env e;
     cases
     |> List.iter (fun {Typedtree.c_lhs = _; c_guard; c_rhs} ->

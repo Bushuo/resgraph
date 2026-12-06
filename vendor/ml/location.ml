@@ -27,26 +27,26 @@ let in_file name =
 
 let none = in_file "_none_"
 
-let input_name = ref "_none_"
-let set_input_name name = if name <> "" then input_name := name
+let get_input_name () = (Compiler_request_state.current ()).input_name
+let set_input_name name =
+  if name <> "" then (Compiler_request_state.current ()).input_name <- name
+
 (* Terminal info *)
 
 (* Print the location in some way or another *)
 
 open Format
 
-let show_filename file = if file = "_none_" then !input_name else file
+let show_filename file = if file = "_none_" then get_input_name () else file
 
 let print_filename ppf file = Format.fprintf ppf "%s" (show_filename file)
-
-let draw_underline_in_code_frame = ref false
 
 (* return file, line, char from the given position *)
 let get_pos_info pos = (pos.pos_fname, pos.pos_lnum, pos.pos_cnum - pos.pos_bol)
 
 let setup_colors () =
-  Misc.Color.setup !Clflags.color;
-  Code_frame.setup !Clflags.color
+  Misc.Color.setup !((Clflags.current ()).color);
+  Code_frame.setup !((Clflags.current ()).color)
 
 (* ocaml's reported line/col numbering is horrible and super error-prone
    when being handled programmatically (or humanly for that matter. If you're
@@ -142,10 +142,8 @@ let print ?(src = None) ~message_kind intro ppf (loc : t) =
          branch might not be reached (aka no inline file content display) so
          we don't wanna end up with two line breaks in the the consequent *)
       fprintf ppf "@,%s"
-        (Code_frame.print
-           ~draw_underline:!draw_underline_in_code_frame
-           ~is_warning:(message_kind = `warning) ~src ~start_pos:loc.loc_start
-           ~end_pos:loc.loc_end)
+        (Code_frame.print ~is_warning:(message_kind = `warning) ~src
+           ~start_pos:loc.loc_start ~end_pos:loc.loc_end)
     with
     (* this might happen if the file is e.g. "", "_none_" or any of the fake file name placeholders.
        we've already printed the location above, so nothing more to do here. *)
@@ -170,7 +168,13 @@ let warning_printer = ref default_warning_printer
 let print_warning loc ppf w = !warning_printer loc ppf w
 
 let formatter_for_warnings = ref err_formatter
-let prerr_warning loc w = print_warning loc !formatter_for_warnings w
+let prerr_warning loc w =
+  let ppf =
+    if Compiler_request_output.is_active () then
+      Compiler_request_output.stderr_formatter ()
+    else !formatter_for_warnings
+  in
+  print_warning loc ppf w
 
 type 'a loc = {txt: 'a; loc: t}
 
@@ -203,7 +207,7 @@ let pp_ksprintf ?before k fmt =
    is always added by the compiler after the message has been formatted *)
 let print_phanton_error_prefix ppf =
   (* modified from the original. We use only 2 indentations for error report
-     (see super_error_reporter above) *)
+     (see default_error_reporter below) *)
   Format.pp_print_as ppf 2 ""
 
 let errorf ?(loc = none) ?(sub = []) ?(if_highlight = "") fmt =
@@ -262,20 +266,12 @@ let report_error ?(custom_intro = None) ?(src = None) ppf err =
 let error_of_printer loc print x = errorf ~loc "%a@?" print x
 
 let error_of_printer_file print x =
-  error_of_printer (in_file !input_name) print x
+  error_of_printer (in_file (get_input_name ())) print x
 
 let () =
   register_error_of_exn (function
     | Sys_error msg ->
-      Some (errorf ~loc:(in_file !input_name) "I/O error: %s" msg)
-    | Misc.HookExnWrapper {error = e; hook_name; hook_info = {Misc.sourcefile}}
-      ->
-      let sub =
-        match error_of_exn e with
-        | None | Some `Already_displayed -> error (Printexc.to_string e)
-        | Some (`Ok err) -> err
-      in
-      Some (errorf ~loc:(in_file sourcefile) "In hook %S:" hook_name ~sub:[sub])
+      Some (errorf ~loc:(in_file (get_input_name ())) "I/O error: %s" msg)
     | _ -> None)
 
 external reraise : exn -> 'a = "%reraise"
@@ -304,14 +300,6 @@ let raise_errorf ?(loc = none) ?(sub = []) ?(if_highlight = "") =
 
 let deprecated ?(can_be_automigrated = false) ?(def = none) ?(use = none) loc
     msg =
-  if
-    can_be_automigrated && !Warnings.llm_mode && (not loc.loc_ghost)
-    && loc.loc_start.pos_fname <> "_none_"
-  then (
-    Suggested_actions.add
-      {loc; action = Suggested_actions.ApplyAutomaticMigrationsForCurrentFile};
-    Suggested_actions.add
-      {loc; action = Suggested_actions.ApplyAutomaticMigrationsForFullProject});
   prerr_warning loc (Warnings.Deprecated (msg, def, use, can_be_automigrated))
 
 let map_loc f {txt; loc} = {txt = f txt; loc}

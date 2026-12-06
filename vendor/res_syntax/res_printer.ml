@@ -1,9 +1,9 @@
 module Doc = Res_doc
-module CommentTable = Res_comments_table
+module Comment_table = Res_comments_table
 module Comment = Res_comment
 module Token = Res_token
 module Parens = Res_parens
-module ParsetreeViewer = Res_parsetree_viewer
+module Parsetree_viewer = Res_parsetree_viewer
 
 let default_print_width = 100
 
@@ -28,8 +28,38 @@ let add_parens doc =
          Doc.rparen;
        ])
 
-let add_braces doc =
-  Doc.group
+(* Keep the delimiters on the expression's first and last lines. The parser
+   excludes parentheses from expression locations, so breaking just inside
+   them would create blank lines or move comments on the next formatting pass. *)
+let add_statement_parens doc =
+  Doc.group (Doc.concat [Doc.lparen; doc; Doc.rparen])
+
+(* Module expressions hug their parens, so a multi-line structure or
+   signature keeps its braces next to them: [(M: {...})] *)
+let add_mod_expr_parens doc = Doc.concat [Doc.lparen; doc; Doc.rparen]
+
+(* Whether a module expression's printed form starts with a doc comment:
+   doc comments print before other attributes, and an unparenthesized
+   constraint or application starts with its leftmost module *)
+let rec mod_expr_starts_with_doc_comment (mod_expr : Parsetree.module_expr) =
+  match mod_expr.pmod_desc with
+  (* A functor's attributes print on its first parameter, an await's after
+     [await] *)
+  | Pmod_functor _ | Pmod_await _ -> false
+  | _
+    when List.exists Parsetree_viewer.is_doc_comment_attribute
+           mod_expr.pmod_attributes ->
+    true
+  | _ when Parsetree_viewer.mod_expr_has_attributes mod_expr -> false
+  | Pmod_constraint (inner, _) -> mod_expr_starts_with_doc_comment inner
+  | Pmod_apply _ ->
+    let _, call_expr = Parsetree_viewer.mod_expr_apply mod_expr in
+    (not (Parens.mod_apply_callee call_expr))
+    && mod_expr_starts_with_doc_comment call_expr
+  | _ -> false
+
+let add_braces ?(force_break = false) doc =
+  Doc.breakable_group ~force_break
     (Doc.concat
        [
          Doc.lbrace;
@@ -43,12 +73,11 @@ let add_async doc = Doc.concat [Doc.text "async "; doc]
 let has_inline_type_definitions type_declarations =
   type_declarations
   |> List.find_opt (fun (td : Parsetree.type_declaration) ->
-         Res_parsetree_viewer.has_inline_record_definition_attribute
-           td.ptype_attributes)
+      td.ptype_origin = Inline_record_definition)
   |> Option.is_some
 
 let get_first_leading_comment tbl loc =
-  match Hashtbl.find tbl.CommentTable.leading loc with
+  match Hashtbl.find tbl.Comment_table.leading loc with
   | comment :: _ -> Some comment
   | [] -> None
   | exception Not_found -> None
@@ -59,19 +88,18 @@ let has_leading_line_comment tbl loc =
   | Some comment -> Comment.is_single_line_comment comment
   | None -> false
 
-let get_leading_line_comment_count tbl loc =
-  match Hashtbl.find_opt tbl.CommentTable.leading loc with
-  | Some comments ->
-    List.filter Comment.is_single_line_comment comments |> List.length
-  | None -> 0
-
 let has_trailing_single_line_comment tbl loc =
-  match Hashtbl.find_opt tbl.CommentTable.trailing loc with
+  match Hashtbl.find_opt tbl.Comment_table.trailing loc with
   | Some (comment :: _) -> Comment.is_single_line_comment comment
   | _ -> false
 
+let has_any_trailing_line_comment tbl loc =
+  match Hashtbl.find_opt tbl.Comment_table.trailing loc with
+  | Some comments -> List.exists Comment.is_single_line_comment comments
+  | None -> false
+
 let has_comment_below tbl loc =
-  match Hashtbl.find tbl.CommentTable.trailing loc with
+  match Hashtbl.find tbl.Comment_table.trailing loc with
   | comment :: _ ->
     let comment_loc = Comment.loc comment in
     comment_loc.Location.loc_start.pos_lnum > loc.Location.loc_end.pos_lnum
@@ -79,19 +107,37 @@ let has_comment_below tbl loc =
   | exception Not_found -> false
 
 let has_comments_inside tbl loc =
-  match Hashtbl.find_opt tbl.CommentTable.inside loc with
+  match Hashtbl.find_opt tbl.Comment_table.inside loc with
   | None -> false
   | _ -> true
 
 let has_trailing_comments tbl loc =
-  match Hashtbl.find_opt tbl.CommentTable.trailing loc with
+  match Hashtbl.find_opt tbl.Comment_table.trailing loc with
   | None -> false
   | _ -> true
 
 let has_leading_comments tbl loc =
-  match Hashtbl.find_opt tbl.CommentTable.leading loc with
+  match Hashtbl.find_opt tbl.Comment_table.leading loc with
   | None -> false
   | _ -> true
+
+(* Compact layouts print expression comments but not comments on the full
+ * labeled argument. For unlabeled arguments, leading expression comments
+ * already work in the compact layout; forcing a different layout can make
+ * comments exposed by removing parameter parentheses unstable. *)
+let argument_requires_regular_layout cmt_tbl ((lbl, arg) as argument) =
+  let loc = Parsetree_viewer.argument_loc argument in
+  let has_leading_label_comments =
+    match lbl with
+    | Asttypes.Nolabel -> false
+    | Labelled _ | Optional _ ->
+      has_leading_comments cmt_tbl loc
+      || has_leading_comments cmt_tbl arg.Parsetree.pexp_loc
+  in
+  (* Trailing comments can escape compact layouts when the body breaks. *)
+  has_leading_label_comments
+  || has_trailing_comments cmt_tbl loc
+  || has_trailing_comments cmt_tbl arg.pexp_loc
 
 let print_multiline_comment_content txt =
   (* Turns
@@ -135,6 +181,14 @@ let print_multiline_comment_content txt =
     Doc.concat
       [Doc.text "/* "; Doc.text (Comment.trim_spaces line); Doc.text " */"]
   | first :: rest ->
+    (* The printer writes the line break, so drop the CRs of a CRLF one *)
+    let first =
+      let len = ref (String.length first) in
+      while !len > 0 && String.unsafe_get first (!len - 1) = '\r' do
+        decr len
+      done;
+      String.sub first 0 !len [@doesNotRaise]
+    in
     let first_line = Comment.trim_spaces first in
     Doc.concat
       [
@@ -176,13 +230,14 @@ let print_trailing_comment (prev_loc : Location.t) (node_loc : Location.t)
   else if not single_line then Doc.concat [Doc.space; content]
   else Doc.line_suffix (Doc.concat [Doc.space; content])
 
+let print_comment_content comment =
+  let txt = Comment.txt comment in
+  if Comment.is_single_line_comment comment then Doc.text ("//" ^ txt)
+  else print_multiline_comment_content txt
+
 let print_leading_comment ?next_comment comment =
   let single_line = Comment.is_single_line_comment comment in
-  let content =
-    let txt = Comment.txt comment in
-    if single_line then Doc.text ("//" ^ txt)
-    else print_multiline_comment_content txt
-  in
+  let content = print_comment_content comment in
   let separator =
     Doc.concat
       [
@@ -236,7 +291,7 @@ let print_comments_inside cmt_tbl loc =
       let cmt_doc = Doc.concat [print_comment comment; Doc.line] in
       loop (cmt_doc :: acc) rest
   in
-  match Hashtbl.find cmt_tbl.CommentTable.inside loc with
+  match Hashtbl.find cmt_tbl.Comment_table.inside loc with
   | exception Not_found -> Doc.nil
   | comments ->
     Hashtbl.remove cmt_tbl.inside loc;
@@ -248,7 +303,9 @@ let print_comments_inside_file cmt_tbl =
     match comments with
     | [] -> Doc.nil
     | [comment] ->
-      let cmt_doc = print_leading_comment comment in
+      (* Nothing follows the last comment: the line break after a line comment
+         would add an empty line to the final newline of the file. *)
+      let cmt_doc = print_comment_content comment in
       let doc =
         Doc.group (Doc.concat [Doc.concat (List.rev (cmt_doc :: acc))])
       in
@@ -257,7 +314,7 @@ let print_comments_inside_file cmt_tbl =
       let cmt_doc = print_leading_comment ~next_comment comment in
       loop (cmt_doc :: acc) rest
   in
-  match Hashtbl.find cmt_tbl.CommentTable.inside Location.none with
+  match Hashtbl.find cmt_tbl.Comment_table.inside Location.none with
   | exception Not_found -> Doc.nil
   | comments ->
     Hashtbl.remove cmt_tbl.inside Location.none;
@@ -280,10 +337,8 @@ let print_leading_comments node tbl loc =
         else if diff > 1 then Doc.concat [Doc.hard_line; Doc.hard_line]
         else Doc.hard_line
       in
-      let doc =
-        Doc.group
-          (Doc.concat [Doc.concat (List.rev (cmt_doc :: acc)); separator; node])
-      in
+      let comments = Doc.concat (List.rev (separator :: cmt_doc :: acc)) in
+      let doc = Doc.group (Doc.concat [Doc.comment comments; node]) in
       doc
     | comment :: (next_comment :: _comments as rest) ->
       let cmt_doc = print_leading_comment ~next_comment comment in
@@ -315,14 +370,38 @@ let print_trailing_comments node tbl loc =
     let cmts_doc = loop loc [] comments in
     Doc.concat [node; cmts_doc]
 
-let print_comments doc (tbl : CommentTable.t) loc =
+let print_comments doc (tbl : Comment_table.t) loc =
   let doc_with_leading_comments = print_leading_comments doc tbl.leading loc in
   print_trailing_comments doc_with_leading_comments tbl.trailing loc
 
-let print_list ~get_loc ~nodes ~print ?(force_break = false) t =
-  let rec loop (prev_loc : Location.t) acc nodes =
+(* Prints [doc] with the comments of [loc], followed by [marker], a token that
+   the source writes right after [loc] (such as [=?]). The trailing comments
+   adjacent to [loc] precede the marker in the source and print before it; the
+   remaining trailing comments print after it. *)
+let print_comments_before_marker doc (tbl : Comment_table.t) loc marker =
+  let after_marker =
+    match Hashtbl.find_opt tbl.trailing loc with
+    | None -> []
+    | Some comments ->
+      let before_marker, after_marker =
+        Comment_table.partition_adjacent_trailing loc comments
+      in
+      Hashtbl.replace tbl.trailing loc before_marker;
+      after_marker
+  in
+  let doc = Doc.concat [print_comments doc tbl loc; marker] in
+  match after_marker with
+  | [] -> doc
+  | _ ->
+    Hashtbl.replace tbl.trailing loc after_marker;
+    print_trailing_comments doc tbl.trailing loc
+
+(* [~space_multiline] adds a blank line next to nodes printed on several lines *)
+let print_list ~get_loc ~nodes ~print ?(force_break = false)
+    ?(space_multiline = false) t =
+  let rec loop first_loc_opt prev_loc_opt acc nodes =
     match nodes with
-    | [] -> (prev_loc, Doc.concat (List.rev acc))
+    | [] -> (first_loc_opt, prev_loc_opt, Doc.concat (List.rev acc))
     | node :: nodes ->
       let loc = get_loc node in
       let start_pos =
@@ -330,30 +409,44 @@ let print_list ~get_loc ~nodes ~print ?(force_break = false) t =
         | None -> loc.loc_start
         | Some comment -> (Comment.loc comment).loc_start
       in
-      let sep =
-        if start_pos.pos_lnum - prev_loc.loc_end.pos_lnum > 1 then
-          Doc.concat [Doc.hard_line; Doc.hard_line]
-        else Doc.hard_line
-      in
-      let doc = print_comments (print node t) t loc in
-      loop loc (doc :: sep :: acc) nodes
+      let raw_doc = print node t in
+      if Doc.is_nil raw_doc then loop first_loc_opt prev_loc_opt acc nodes
+      else
+        let doc = print_comments raw_doc t loc in
+        let acc =
+          match (prev_loc_opt, acc) with
+          | Some prev_loc, prev_doc :: _ ->
+            let sep =
+              if start_pos.pos_lnum - prev_loc.Location.loc_end.pos_lnum > 1
+              then Doc.concat [Doc.hard_line; Doc.hard_line]
+              else if space_multiline then
+                Doc.item_separator ~prev:prev_doc ~next:doc
+              else Doc.hard_line
+            in
+            doc :: sep :: acc
+          | _ -> [doc]
+        in
+        let first_loc_opt =
+          match first_loc_opt with
+          | None -> Some loc
+          | Some _ -> first_loc_opt
+        in
+        loop first_loc_opt (Some loc) acc nodes
   in
-  match nodes with
-  | [] -> Doc.nil
-  | node :: nodes ->
-    let first_loc = get_loc node in
-    let doc = print_comments (print node t) t first_loc in
-    let last_loc, docs = loop first_loc [doc] nodes in
+  let first_loc_opt, last_loc_opt, docs = loop None None [] nodes in
+  match (first_loc_opt, last_loc_opt) with
+  | Some first_loc, Some last_loc ->
     let force_break =
       force_break || first_loc.loc_start.pos_lnum != last_loc.loc_end.pos_lnum
     in
     Doc.breakable_group ~force_break docs
+  | _ -> Doc.nil
 
 let print_listi ~get_loc ~nodes ~print ?(ignore_empty_lines = false)
     ?(force_break = false) t =
-  let rec loop i (prev_loc : Location.t) acc nodes =
+  let rec loop i first_loc_opt prev_loc_opt acc nodes =
     match nodes with
-    | [] -> (prev_loc, Doc.concat (List.rev acc))
+    | [] -> (first_loc_opt, prev_loc_opt, Doc.concat (List.rev acc))
     | node :: nodes ->
       let loc = get_loc node in
       let start_pos =
@@ -361,34 +454,42 @@ let print_listi ~get_loc ~nodes ~print ?(ignore_empty_lines = false)
         | None -> loc.loc_start
         | Some comment -> (Comment.loc comment).loc_start
       in
-      let sep =
-        if
-          start_pos.pos_lnum - prev_loc.loc_end.pos_lnum > 1
-          && not ignore_empty_lines
-        then Doc.concat [Doc.hard_line; Doc.hard_line]
-        else Doc.line
-      in
-      let doc = print_comments (print node t i) t loc in
-      loop (i + 1) loc (doc :: sep :: acc) nodes
+      let raw_doc = print node t i in
+      if Doc.is_nil raw_doc then loop i first_loc_opt prev_loc_opt acc nodes
+      else
+        let doc = print_comments raw_doc t loc in
+        let acc =
+          match prev_loc_opt with
+          | None -> [doc]
+          | Some prev_loc ->
+            let sep =
+              if
+                start_pos.pos_lnum - prev_loc.Location.loc_end.pos_lnum > 1
+                && not ignore_empty_lines
+              then Doc.concat [Doc.hard_line; Doc.hard_line]
+              else Doc.line
+            in
+            doc :: sep :: acc
+        in
+        let first_loc_opt =
+          match first_loc_opt with
+          | None -> Some loc
+          | Some _ -> first_loc_opt
+        in
+        loop (i + 1) first_loc_opt (Some loc) acc nodes
   in
-  match nodes with
-  | [] -> Doc.nil
-  | node :: nodes ->
-    let first_loc = get_loc node in
-    let doc = print_comments (print node t 0) t first_loc in
-    let last_loc, docs = loop 1 first_loc [doc] nodes in
+  let first_loc_opt, last_loc_opt, docs = loop 0 None None [] nodes in
+  match (first_loc_opt, last_loc_opt) with
+  | Some first_loc, Some last_loc ->
     let force_break =
       force_break || first_loc.loc_start.pos_lnum != last_loc.loc_end.pos_lnum
     in
     Doc.breakable_group ~force_break docs
+  | _ -> Doc.nil
 
 let rec print_longident_aux accu = function
   | Longident.Lident s -> Doc.text s :: accu
   | Ldot (lid, s) -> print_longident_aux (Doc.text s :: accu) lid
-  | Lapply (lid1, lid2) ->
-    let d1 = Doc.join ~sep:Doc.dot (print_longident_aux [] lid1) in
-    let d2 = Doc.join ~sep:Doc.dot (print_longident_aux [] lid2) in
-    Doc.concat [d1; Doc.lparen; d2; Doc.rparen] :: accu
 
 let print_longident = function
   | Longident.Lident txt -> Doc.text txt
@@ -406,11 +507,17 @@ let classify_ident_content ?(allow_uident = false) ?(allow_hyphen = false) txt =
         match String.unsafe_get txt i with
         | '\\' -> UppercaseExoticIdent
         | 'A' .. 'Z' when allow_uident -> loop (i + 1)
-        | 'a' .. 'z' | '_' -> loop (i + 1)
+        | 'a' .. 'z' | '$' -> loop (i + 1)
+        (* The scanner reads [_] as an identifier only when one of these
+           follows; otherwise it is a wildcard. *)
+        | '_' when len > 1 -> (
+          match String.unsafe_get txt 1 with
+          | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '_' | '$' -> loop (i + 1)
+          | _ -> ExoticIdent)
         | _ -> ExoticIdent
       else
         match String.unsafe_get txt i with
-        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '\'' | '_' -> loop (i + 1)
+        | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '\'' | '_' | '$' -> loop (i + 1)
         | '-' when allow_hyphen -> loop (i + 1)
         | _ -> ExoticIdent
     in
@@ -441,8 +548,8 @@ let is_valid_numeric_polyvar_number (x : string) =
   if len > 1 then
     a > 48
     && for_all_from x 1 (function
-         | '0' .. '9' -> true
-         | _ -> false)
+      | '0' .. '9' -> true
+      | _ -> false)
   else a >= 48
 
 (* Exotic identifiers in poly-vars have a "lighter" syntax: #"ease-in" *)
@@ -473,33 +580,47 @@ let find_inline_record_definition inline_record_name
   | Some inline_record_definitions ->
     inline_record_definitions
     |> List.find_opt (fun (r : Parsetree.type_declaration) ->
-           r.ptype_name.txt = inline_record_name)
+        r.ptype_name.txt = inline_record_name)
+
+let pending_inline_record_definitions inline_record_definitions =
+  let external_name_of_type_declaration
+      (type_declaration : Parsetree.type_declaration) =
+    match String.index_opt type_declaration.ptype_name.txt '.' with
+    | None -> None
+    | Some index -> Some (String.sub type_declaration.ptype_name.txt 0 index)
+  in
+  match inline_record_definitions with
+  | [] -> None
+  | first :: rest -> (
+    match external_name_of_type_declaration first with
+    | None -> None
+    | Some external_name ->
+      if
+        List.for_all
+          (fun type_declaration ->
+            external_name_of_type_declaration type_declaration
+            = Some external_name)
+          rest
+      then Some (external_name, inline_record_definitions)
+      else None)
 
 let print_lident l =
-  let flat_lid_opt lid =
+  let flat_lid lid =
     let rec flat accu = function
-      | Longident.Lident s -> Some (s :: accu)
+      | Longident.Lident s -> s :: accu
       | Ldot (lid, s) -> flat (s :: accu) lid
-      | Lapply (_, _) -> None
     in
     flat [] lid
   in
   match l with
   | Longident.Lident txt -> print_ident_like txt
   | Longident.Ldot (path, txt) ->
-    let doc =
-      match flat_lid_opt path with
-      | Some txts ->
-        Doc.concat
-          [
-            Doc.join ~sep:Doc.dot (List.map Doc.text txts);
-            Doc.dot;
-            print_ident_like txt;
-          ]
-      | None -> Doc.text "printLident: Longident.Lapply is not supported"
-    in
-    doc
-  | Lapply (_, _) -> Doc.text "printLident: Longident.Lapply is not supported"
+    Doc.concat
+      [
+        Doc.join ~sep:Doc.dot (List.map Doc.text (flat_lid path));
+        Doc.dot;
+        print_ident_like txt;
+      ]
 
 let print_longident_location l cmt_tbl =
   let doc = print_longident l.Location.txt in
@@ -523,54 +644,56 @@ let print_string_contents txt =
   let lines = String.split_on_char '\n' txt in
   Doc.join ~sep:Doc.literal_line (List.map Doc.text lines)
 
-let print_constant ?(template_literal = false) c =
+let interleave_template_parts sources values =
+  let rec loop acc sources values =
+    match (sources, values) with
+    | [source], [] -> Doc.concat [acc; source]
+    | source :: sources, value :: values ->
+      loop (Doc.concat [acc; source; value]) sources values
+    | _ -> assert false
+  in
+  loop Doc.nil sources values
+
+let print_constant c =
   match c with
   | Parsetree.Pconst_integer (s, suffix) -> (
     match suffix with
     | Some c -> Doc.text (s ^ Char.escaped c)
     | None -> Doc.text s)
-  | Pconst_string (txt, None) ->
-    Doc.concat [Doc.text "\""; print_string_contents txt; Doc.text "\""]
-  | Pconst_string (txt, Some prefix) ->
-    if prefix = "INTERNAL_RES_CHAR_CONTENTS" then
-      Doc.concat [Doc.text "'"; Doc.text txt; Doc.text "'"]
-    else
-      let lquote, rquote =
-        if template_literal then ("`", "`") else ("\"", "\"")
-      in
-      Doc.concat
-        [
-          (if prefix = "js" then Doc.nil else Doc.text prefix);
-          Doc.text lquote;
-          print_string_contents txt;
-          Doc.text rquote;
-        ]
+  | Pconst_string payload ->
+    Doc.concat
+      [
+        Doc.text "\"";
+        print_string_contents (String_literal.string_source payload);
+        Doc.text "\"";
+      ]
+  | Pconst_char {source} ->
+    Doc.concat [Doc.text "'"; Doc.text source; Doc.text "'"]
   | Pconst_float (s, _) -> Doc.text s
-  | Pconst_char c ->
-    let str =
-      match Char.unsafe_chr c with
-      | '\'' -> "\\'"
-      | '\\' -> "\\\\"
-      | '\n' -> "\\n"
-      | '\t' -> "\\t"
-      | '\r' -> "\\r"
-      | '\b' -> "\\b"
-      | ' ' .. '~' as c ->
-        let s = (Bytes.create [@doesNotRaise]) 1 in
-        Bytes.unsafe_set s 0 c;
-        Bytes.unsafe_to_string s
-      | _ -> Res_utf8.encode_code_point c
-    in
-    Doc.text ("'" ^ str ^ "'")
 
 module State = struct
   let custom_layout_threshold = 2
 
-  type t = {custom_layout: int}
+  type pending_inline_record_definitions = {
+    external_name: string;
+    definitions: Parsetree.type_declaration list;
+  }
 
-  let init () = {custom_layout = 0}
+  type t = {
+    custom_layout: int;
+    mutable pending_inline_record_defs_for_external:
+      pending_inline_record_definitions option;
+  }
 
-  let next_custom_layout t = {custom_layout = t.custom_layout + 1}
+  let init () =
+    {custom_layout = 0; pending_inline_record_defs_for_external = None}
+
+  let next_custom_layout t =
+    {
+      custom_layout = t.custom_layout + 1;
+      pending_inline_record_defs_for_external =
+        t.pending_inline_record_defs_for_external;
+    }
 
   let should_break_callback t = t.custom_layout > custom_layout_threshold
 end
@@ -579,15 +702,35 @@ let rec print_structure ~state (s : Parsetree.structure) t =
   match s with
   | [] -> print_comments_inside_file t
   | structure ->
-    print_list
+    let previous_can_continue = ref false in
+    print_list ~space_multiline:true
       ~get_loc:(fun s -> s.Parsetree.pstr_loc)
       ~nodes:structure
-      ~print:(print_structure_item ~state)
+      ~print:(fun item cmt_tbl ->
+        let protect_regexp = !previous_can_continue in
+        (previous_can_continue :=
+           match item.Parsetree.pstr_desc with
+           | Pstr_value _ | Pstr_eval _ -> true
+           | _ -> false);
+        print_structure_item ~state ~protect_regexp item cmt_tbl)
       t
 
-and print_structure_item ~state (si : Parsetree.structure_item) cmt_tbl =
+and print_statement_expr ~protect_regexp expr kind doc =
+  match kind with
+  | Parens.Parenthesized -> add_parens doc
+  | Braced braces -> print_braces doc expr braces
+  | Nothing when protect_regexp && Parens.starts_with_regexp expr ->
+    add_statement_parens doc
+  | Nothing -> doc
+
+and print_structure_item ~state ?(protect_regexp = false)
+    (si : Parsetree.structure_item) cmt_tbl =
+  let clear_pending () =
+    state.State.pending_inline_record_defs_for_external <- None
+  in
   match si.pstr_desc with
   | Pstr_value (rec_flag, value_bindings) ->
+    clear_pending ();
     let rec_flag =
       match rec_flag with
       | Asttypes.Nonrecursive -> Doc.nil
@@ -599,17 +742,27 @@ and print_structure_item ~state (si : Parsetree.structure_item) cmt_tbl =
   | Pstr_primitive value_description ->
     print_value_description ~state value_description cmt_tbl
   | Pstr_eval (expr, attrs) ->
+    clear_pending ();
     let expr_doc =
+      let protect_regexp = protect_regexp && attrs = [] in
       let doc = print_expression_with_comments ~state expr cmt_tbl in
-      match Parens.structure_expr expr with
-      | Parens.Parenthesized -> add_parens doc
-      | Braced braces -> print_braces doc expr braces
-      | Nothing -> doc
+      print_statement_expr ~protect_regexp expr (Parens.structure_expr expr) doc
     in
     Doc.concat [print_attributes ~state attrs cmt_tbl; expr_doc]
   | Pstr_attribute attr ->
+    clear_pending ();
     fst (print_attribute ~state ~standalone:true attr cmt_tbl)
+  | Pstr_raw {name_loc; source; attrs} ->
+    clear_pending ();
+    Doc.concat
+      [
+        print_attributes ~state attrs cmt_tbl;
+        print_extension ~state ~at_module_lvl:true
+          (Ast_raw.to_extension ~name:"raw" ~name_loc source)
+          cmt_tbl;
+      ]
   | Pstr_extension (extension, attrs) ->
+    clear_pending ();
     Doc.concat
       [
         print_attributes ~state attrs cmt_tbl;
@@ -617,22 +770,29 @@ and print_structure_item ~state (si : Parsetree.structure_item) cmt_tbl =
           [print_extension ~state ~at_module_lvl:true extension cmt_tbl];
       ]
   | Pstr_include include_declaration ->
+    clear_pending ();
     print_include_declaration ~state include_declaration cmt_tbl
   | Pstr_open open_description ->
+    clear_pending ();
     print_open_description ~state open_description cmt_tbl
   | Pstr_modtype mod_type_decl ->
+    clear_pending ();
     print_module_type_declaration ~state mod_type_decl cmt_tbl
   | Pstr_module module_binding ->
+    clear_pending ();
     print_module_binding ~state ~is_rec:false module_binding cmt_tbl 0
   | Pstr_recmodule module_bindings ->
+    clear_pending ();
     print_listi
       ~get_loc:(fun mb -> mb.Parsetree.pmb_loc)
       ~nodes:module_bindings
       ~print:(print_module_binding ~state ~is_rec:true)
       cmt_tbl
   | Pstr_exception extension_constructor ->
+    clear_pending ();
     print_exception_def ~state extension_constructor cmt_tbl
   | Pstr_typext type_extension ->
+    clear_pending ();
     print_type_extension ~state type_extension cmt_tbl
 
 and print_type_extension ~state (te : Parsetree.type_extension) cmt_tbl =
@@ -660,16 +820,7 @@ and print_type_extension ~state (te : Parsetree.type_extension) cmt_tbl =
         ~nodes:ecs ~force_break cmt_tbl
     in
     Doc.breakable_group ~force_break
-      (Doc.indent
-         (Doc.concat
-            [
-              Doc.line;
-              private_flag;
-              rows;
-              (* Doc.join ~sep:Doc.line ( *)
-              (* List.mapi printExtensionConstructor ecs *)
-              (* ) *)
-            ]))
+      (Doc.indent (Doc.concat [Doc.line; private_flag; rows]))
   in
   Doc.group
     (Doc.concat
@@ -692,18 +843,17 @@ and print_module_binding ~state ~is_rec module_binding cmt_tbl i =
   in
   let mod_expr_doc, mod_constraint_doc =
     match module_binding.pmb_expr with
-    | {pmod_desc = Pmod_constraint (mod_expr, mod_type)}
-      when not
-             (ParsetreeViewer.has_await_attribute
-                module_binding.pmb_expr.pmod_attributes) ->
-      ( print_mod_expr ~state mod_expr cmt_tbl,
+    | {pmod_desc = Pmod_constraint (mod_expr, mod_type)} as constrained
+    (* [module M: S = E] has no node for the constraint's attributes *)
+      when not (Parsetree_viewer.mod_expr_has_attributes constrained) ->
+      let mod_expr_doc =
+        if Parens.mod_expr_parens constrained then
+          add_mod_expr_parens (print_mod_expr ~state mod_expr cmt_tbl)
+        else print_mod_expr_constraint_parens ~state mod_expr cmt_tbl
+      in
+      ( mod_expr_doc,
         Doc.concat [Doc.text ": "; print_mod_type ~state mod_type cmt_tbl] )
     | mod_expr -> (print_mod_expr ~state mod_expr cmt_tbl, Doc.nil)
-  in
-  let mod_expr_doc_parens =
-    if Parens.mod_expr_parens module_binding.pmb_expr then
-      Doc.concat [Doc.lparen; mod_expr_doc; Doc.rparen]
-    else mod_expr_doc
   in
   let mod_name =
     let doc = Doc.text module_binding.pmb_name.Location.txt in
@@ -718,7 +868,7 @@ and print_module_binding ~state ~is_rec module_binding cmt_tbl i =
         mod_name;
         mod_constraint_doc;
         Doc.text " = ";
-        mod_expr_doc_parens;
+        mod_expr_doc;
       ]
   in
   print_comments doc cmt_tbl module_binding.pmb_loc
@@ -779,7 +929,7 @@ and print_mod_type ~state mod_type cmt_tbl =
           print_attributes ~state mod_type.pmty_attributes cmt_tbl; signature_doc;
         ]
     | Pmty_functor _ ->
-      let parameters, return_type = ParsetreeViewer.functor_type mod_type in
+      let parameters, return_type = Parsetree_viewer.functor_type mod_type in
       let parameters_doc =
         match parameters with
         | [] -> Doc.nil
@@ -861,15 +1011,26 @@ and print_mod_type ~state mod_type cmt_tbl =
         if Parens.mod_type_functor_return return_type then add_parens doc
         else doc
       in
+      (* When the functor result is a signature, keep its opening brace on the
+         same line as `=>` instead of breaking onto a new line, mirroring how
+         module-expression functors are printed (see print_mod_functor). *)
+      let arrow_sep =
+        match return_type.pmty_desc with
+        | Pmty_signature _ -> Doc.space
+        | _ -> Doc.line
+      in
       Doc.group
         (Doc.concat
            [
              parameters_doc;
-             Doc.group (Doc.concat [Doc.text " =>"; Doc.line; return_doc]);
+             Doc.group (Doc.concat [Doc.text " =>"; arrow_sep; return_doc]);
            ])
     | Pmty_typeof mod_expr ->
       Doc.concat
-        [Doc.text "module type of "; print_mod_expr ~state mod_expr cmt_tbl]
+        [
+          Doc.text "module type of ";
+          print_mod_expr_constraint_parens ~state mod_expr cmt_tbl;
+        ]
     | Pmty_extension extension ->
       print_extension ~state ~at_module_lvl:false extension cmt_tbl
     | Pmty_alias longident ->
@@ -929,7 +1090,8 @@ and print_with_constraint ~state (with_constraint : Parsetree.with_constraint)
     Doc.group
       (print_type_declaration ~state
          ~name:(print_lident_path longident cmt_tbl)
-         ~equal_sign:"=" ~rec_flag:Doc.nil 0 type_declaration CommentTable.empty)
+         ~equal_sign:"=" ~rec_flag:Doc.nil 0 type_declaration
+         Comment_table.empty)
   (* with module X.Y = Z *)
   | Pwith_module ({txt = longident1}, {txt = longident2}) ->
     Doc.concat
@@ -945,7 +1107,7 @@ and print_with_constraint ~state (with_constraint : Parsetree.with_constraint)
       (print_type_declaration ~state
          ~name:(print_lident_path longident cmt_tbl)
          ~equal_sign:":=" ~rec_flag:Doc.nil 0 type_declaration
-         CommentTable.empty)
+         Comment_table.empty)
   | Pwith_modsubst ({txt = longident1}, {txt = longident2}) ->
     Doc.concat
       [
@@ -959,35 +1121,47 @@ and print_signature ~state signature cmt_tbl =
   match signature with
   | [] -> print_comments_inside_file cmt_tbl
   | signature ->
-    print_list
+    print_list ~space_multiline:true
       ~get_loc:(fun s -> s.Parsetree.psig_loc)
       ~nodes:signature
       ~print:(print_signature_item ~state)
       cmt_tbl
 
 and print_signature_item ~state (si : Parsetree.signature_item) cmt_tbl =
+  let clear_pending () =
+    state.State.pending_inline_record_defs_for_external <- None
+  in
   match si.psig_desc with
   | Parsetree.Psig_value value_description ->
     print_value_description ~state value_description cmt_tbl
   | Psig_type (rec_flag, type_declarations) ->
     print_type_declarations ~state ~rec_flag type_declarations cmt_tbl
   | Psig_typext type_extension ->
+    clear_pending ();
     print_type_extension ~state type_extension cmt_tbl
   | Psig_exception extension_constructor ->
+    clear_pending ();
     print_exception_def ~state extension_constructor cmt_tbl
   | Psig_module module_declaration ->
+    clear_pending ();
     print_module_declaration ~state module_declaration cmt_tbl
   | Psig_recmodule module_declarations ->
+    clear_pending ();
     print_rec_module_declarations ~state module_declarations cmt_tbl
   | Psig_modtype mod_type_decl ->
+    clear_pending ();
     print_module_type_declaration ~state mod_type_decl cmt_tbl
   | Psig_open open_description ->
+    clear_pending ();
     print_open_description ~state open_description cmt_tbl
   | Psig_include include_description ->
+    clear_pending ();
     print_include_description ~state include_description cmt_tbl
   | Psig_attribute attr ->
+    clear_pending ();
     fst (print_attribute ~state ~standalone:true attr cmt_tbl)
   | Psig_extension (extension, attrs) ->
+    clear_pending ();
     Doc.concat
       [
         print_attributes ~state attrs cmt_tbl;
@@ -1072,30 +1246,35 @@ and print_include_declaration ~state
       print_attributes ~state include_declaration.pincl_attributes cmt_tbl;
       Doc.text "include ";
       (let include_doc =
-         match include_declaration.pincl_mod.pmod_desc with
+         match include_declaration.pincl_mod with
          (* 
            include Module.Name({ type t = t })
            try as oneliner if there is a single type alias declaration
           *)
-         | Pmod_apply
-             ( {pmod_desc = Pmod_ident longident_loc},
-               {
-                 pmod_desc =
-                   Pmod_structure
-                     [
-                       ({
-                          pstr_desc =
-                            Pstr_type
-                              ( _,
-                                [
-                                  {
-                                    ptype_kind = Ptype_abstract;
-                                    ptype_manifest = Some _;
-                                  };
-                                ] );
-                        } as structure_item);
-                     ];
-               } ) ->
+         | {
+          pmod_attributes = [];
+          pmod_desc =
+            Pmod_apply
+              ( {pmod_desc = Pmod_ident longident_loc; pmod_attributes = []},
+                {
+                  pmod_attributes = [];
+                  pmod_desc =
+                    Pmod_structure
+                      [
+                        ({
+                           pstr_desc =
+                             Pstr_type
+                               ( _,
+                                 [
+                                   {
+                                     ptype_kind = Ptype_abstract;
+                                     ptype_manifest = Some _;
+                                   };
+                                 ] );
+                         } as structure_item);
+                      ];
+                } );
+         } ->
            Doc.concat
              [
                print_longident_location longident_loc cmt_tbl;
@@ -1117,7 +1296,7 @@ and print_include_declaration ~state
              ]
          | _ -> print_mod_expr ~state include_declaration.pincl_mod cmt_tbl
        in
-       if Parens.include_mod_expr include_declaration.pincl_mod then
+       if Parens.mod_constraint include_declaration.pincl_mod then
          add_parens include_doc
        else include_doc);
     ]
@@ -1133,14 +1312,26 @@ and print_value_bindings ~state ~rec_flag (vbs : Parsetree.value_binding list)
 and print_value_description ~state value_description cmt_tbl =
   let is_external =
     match value_description.pval_prim with
-    | [] -> false
-    | _ -> true
+    | None -> false
+    | Some _ -> true
   in
   let attrs =
     print_attributes ~state ~loc:value_description.pval_name.loc
-      value_description.pval_attributes cmt_tbl
+      (Ast_helper.Val.description_attributes value_description)
+      cmt_tbl
   in
   let header = if is_external then "external " else "let " in
+  let inline_record_definitions =
+    match state.State.pending_inline_record_defs_for_external with
+    | Some {external_name; definitions}
+      when is_external && external_name = value_description.pval_name.txt ->
+      state.State.pending_inline_record_defs_for_external <- None;
+      Some definitions
+    | Some _ ->
+      state.State.pending_inline_record_defs_for_external <- None;
+      None
+    | None -> None
+  in
   Doc.group
     (Doc.concat
        [
@@ -1150,7 +1341,8 @@ and print_value_description ~state value_description cmt_tbl =
            (print_ident_like value_description.pval_name.txt)
            cmt_tbl value_description.pval_name.loc;
          Doc.text ": ";
-         print_typ_expr ~state value_description.pval_type cmt_tbl;
+         print_typ_expr ?inline_record_definitions ~state
+           value_description.pval_type cmt_tbl;
          (if is_external then
             Doc.group
               (Doc.concat
@@ -1160,40 +1352,62 @@ and print_value_description ~state value_description cmt_tbl =
                      (Doc.concat
                         [
                           Doc.line;
-                          Doc.join ~sep:Doc.line
-                            (List.map
-                               (fun s ->
-                                 Doc.concat
-                                   [Doc.text "\""; Doc.text s; Doc.text "\""])
-                               value_description.pval_prim);
+                          (let s =
+                             match value_description.pval_prim with
+                             | Some (Prim_name s) | Some (Prim_ffi {name = s})
+                               ->
+                               s
+                             | Some (Prim_inline_const _) | None -> ""
+                           in
+                           Doc.concat [Doc.text "\""; Doc.text s; Doc.text "\""]);
                         ]);
                  ])
           else Doc.nil);
        ])
 
 and print_type_declarations ~state ~rec_flag type_declarations cmt_tbl =
-  if has_inline_type_definitions type_declarations then
+  if has_inline_type_definitions type_declarations then (
     let inline_record_definitions, regular_declarations =
       type_declarations
       |> List.partition (fun (td : Parsetree.type_declaration) ->
-             Res_parsetree_viewer.has_inline_record_definition_attribute
-               td.ptype_attributes)
+          td.ptype_origin = Inline_record_definition)
     in
-    let adjusted_rec_flag =
-      match rec_flag with
-      | Recursive ->
-        if List.length regular_declarations > 1 then Doc.text "rec "
-        else Doc.nil
-      | Nonrecursive -> Doc.nil
-    in
-    print_listi
-      ~get_loc:(fun n -> n.Parsetree.ptype_loc)
-      ~nodes:regular_declarations
-      ~print:
-        (print_type_declaration2 ~inline_record_definitions ~state
-           ~rec_flag:adjusted_rec_flag)
-      cmt_tbl
-  else
+    match regular_declarations with
+    | [] -> (
+      match pending_inline_record_definitions inline_record_definitions with
+      | Some (external_name, definitions) ->
+        state.State.pending_inline_record_defs_for_external <-
+          Some State.{external_name; definitions};
+        Doc.nil
+      | None ->
+        print_listi
+          ~get_loc:(fun n -> n.Parsetree.ptype_loc)
+          ~nodes:type_declarations
+          ~print:
+            (print_type_declaration2 ~state
+               ~rec_flag:
+                 (match rec_flag with
+                 | Nonrecursive -> Doc.nil
+                 | Recursive -> Doc.text "rec "))
+          cmt_tbl)
+    | _ ->
+      state.State.pending_inline_record_defs_for_external <- None;
+      let adjusted_rec_flag =
+        match rec_flag with
+        | Recursive ->
+          if List.length regular_declarations > 1 then Doc.text "rec "
+          else Doc.nil
+        | Nonrecursive -> Doc.nil
+      in
+      print_listi
+        ~get_loc:(fun n -> n.Parsetree.ptype_loc)
+        ~nodes:regular_declarations
+        ~print:
+          (print_type_declaration2 ~inline_record_definitions ~state
+             ~rec_flag:adjusted_rec_flag)
+        cmt_tbl)
+  else (
+    state.State.pending_inline_record_defs_for_external <- None;
     print_listi
       ~get_loc:(fun n -> n.Parsetree.ptype_loc)
       ~nodes:type_declarations
@@ -1203,7 +1417,7 @@ and print_type_declarations ~state ~rec_flag type_declarations cmt_tbl =
              (match rec_flag with
              | Nonrecursive -> Doc.nil
              | Recursive -> Doc.text "rec "))
-      cmt_tbl
+      cmt_tbl)
 
 (*
  * type_declaration = {
@@ -1282,7 +1496,7 @@ and print_type_declaration ~state ~name ~equal_sign ~rec_flag i
           manifest;
           Doc.concat [Doc.space; Doc.text equal_sign; Doc.space];
           print_private_flag td.ptype_private;
-          print_record_declaration ~state lds cmt_tbl;
+          print_record_declaration ~record_loc:td.ptype_loc ~state lds cmt_tbl;
         ]
     | Ptype_variant cds ->
       let manifest =
@@ -1370,8 +1584,8 @@ and print_type_declaration2 ?inline_record_definitions ~state ~rec_flag
             manifest;
             Doc.concat [Doc.space; Doc.text equal_sign; Doc.space];
             print_private_flag td.ptype_private;
-            print_record_declaration ?inline_record_definitions ~state lds
-              cmt_tbl;
+            print_record_declaration ?inline_record_definitions
+              ~record_loc:td.ptype_loc ~state lds cmt_tbl;
           ]
     | Ptype_variant cds ->
       let manifest =
@@ -1417,9 +1631,9 @@ and print_type_definition_constraint ~state
   Doc.concat
     [
       Doc.text "constraint ";
-      print_typ_expr ~state typ1 CommentTable.empty;
+      print_typ_expr ~state typ1 Comment_table.empty;
       Doc.text " = ";
-      print_typ_expr ~state typ2 CommentTable.empty;
+      print_typ_expr ~state typ2 Comment_table.empty;
     ]
 
 and print_private_flag (flag : Asttypes.private_flag) =
@@ -1464,13 +1678,23 @@ and print_type_param ~state (param : Parsetree.core_type * Asttypes.variance)
   in
   Doc.concat [printed_variance; print_typ_expr ~state typ cmt_tbl]
 
+and get_field_start_line (ld : Parsetree.label_declaration) =
+  (* For spread fields (...), use the type location instead of pld_loc
+     because pld_loc may incorrectly include preceding whitespace *)
+  if ld.pld_name.txt = "..." then ld.pld_type.ptyp_loc.loc_start.pos_lnum
+  else ld.pld_loc.loc_start.pos_lnum
+
 and print_record_declaration ?check_break_from_loc ?inline_record_definitions
-    ~state (lds : Parsetree.label_declaration list) cmt_tbl =
+    ?record_loc ~state (lds : Parsetree.label_declaration list) cmt_tbl =
   let force_break =
-    match (check_break_from_loc, lds, List.rev lds) with
+    match (check_break_from_loc, record_loc, lds) with
     | Some loc, _, _ -> loc.Location.loc_start.pos_lnum < loc.loc_end.pos_lnum
-    | _, first :: _, last :: _ ->
-      first.pld_loc.loc_start.pos_lnum < last.pld_loc.loc_end.pos_lnum
+    | None, Some loc, first :: _ ->
+      (* Check if first field is on a different line than the opening brace *)
+      loc.loc_start.pos_lnum < get_field_start_line first
+    | None, None, first :: _ ->
+      let last = List.hd (List.rev lds) in
+      get_field_start_line first < last.pld_loc.loc_end.pos_lnum
     | _, _, _ -> false
   in
   Doc.breakable_group ~force_break
@@ -1497,47 +1721,109 @@ and print_record_declaration ?check_break_from_loc ?inline_record_definitions
          Doc.rbrace;
        ])
 
-and print_literal_dict_expr ~state (e : Parsetree.expression) cmt_tbl =
-  let force_break =
-    e.pexp_loc.loc_start.pos_lnum < e.pexp_loc.loc_end.pos_lnum
-  in
+and collect_literal_dict_rows (e : Parsetree.expression) =
   let tuple_to_row (e : Parsetree.expression) =
     match e with
     | {
      pexp_desc =
        Pexp_tuple
-         [
-           {pexp_desc = Pexp_constant (Pconst_string (name, _)); pexp_loc}; value;
-         ];
+         [{pexp_desc = Pexp_constant (Pconst_string payload); pexp_loc}; value];
     } ->
+      let name = String_literal.string_semantic payload in
       Some ((Location.mkloc (Longident.Lident name) pexp_loc, value), e)
     | _ -> None
   in
-  let rows =
-    match e with
-    | {pexp_desc = Pexp_array expressions} ->
-      List.filter_map tuple_to_row expressions
-    | _ -> []
+  match e with
+  | {pexp_desc = Pexp_array expressions} ->
+    List.filter_map tuple_to_row expressions
+  | _ -> []
+
+(* The rows, separated by [","] and a line, without indentation *)
+and print_literal_dict_rows ~state rows cmt_tbl =
+  Doc.join
+    ~sep:(Doc.concat [Doc.text ","; Doc.line])
+    (List.map
+       (fun ((row, e) :
+              (Longident.t Location.loc * Parsetree.expression)
+              * Parsetree.expression) ->
+         let doc = print_bs_object_row ~state row cmt_tbl in
+         print_comments doc cmt_tbl e.pexp_loc)
+       rows)
+
+and print_literal_dict_expr ~state (e : Parsetree.expression) cmt_tbl =
+  let rows = collect_literal_dict_rows e in
+  let rows_doc = print_literal_dict_rows ~state rows cmt_tbl in
+  let force_break =
+    e.pexp_loc.loc_start.pos_lnum < e.pexp_loc.loc_end.pos_lnum
+    || Doc.will_break rows_doc
+  in
+  if rows = [] then Doc.nil
+  else
+    Doc.breakable_group ~force_break
+      (Doc.concat
+         [
+           Doc.indent (Doc.concat [Doc.soft_line; rows_doc]);
+           Doc.trailing_comma;
+           Doc.soft_line;
+         ])
+
+(* [...expr] in an array, list or dict. The leading comments of [expr] go
+   before the dots, which are part of the spread and not of [expr]. *)
+and print_spread_with_comments ~state expr cmt_tbl =
+  let leading_comments_doc =
+    print_leading_comments Doc.nil cmt_tbl.Comment_table.leading
+      expr.Parsetree.pexp_loc
+  in
+  let doc =
+    let doc = print_expression ~state expr cmt_tbl in
+    match Parens.expr_allowing_coercion expr with
+    | Parens.Parenthesized -> add_parens doc
+    | Braced braces -> print_braces doc expr braces
+    | Nothing -> doc
+  in
+  Doc.concat
+    [
+      leading_comments_doc;
+      Doc.dotdotdot;
+      print_trailing_comments doc cmt_tbl.Comment_table.trailing
+        expr.Parsetree.pexp_loc;
+    ]
+
+and print_spread_dict_expr ~state parts (expr : Parsetree.expression) cmt_tbl =
+  let print_spread_part spread_expr =
+    print_spread_with_comments ~state spread_expr cmt_tbl
+  in
+  let parts_doc =
+    Doc.join
+      ~sep:(Doc.concat [Doc.text ","; Doc.line])
+      (List.map
+         (function
+           | Parsetree_viewer.DictExprRows rows_expr ->
+             (* Already indented with the spreads *)
+             print_literal_dict_rows ~state
+               (collect_literal_dict_rows rows_expr)
+               cmt_tbl
+           | Parsetree_viewer.DictExprSpread spread_expr ->
+             print_spread_part spread_expr)
+         parts)
+  in
+  let inside_comments_doc = print_comments_inside cmt_tbl expr.pexp_loc in
+  let force_break =
+    expr.pexp_loc.loc_start.pos_lnum < expr.pexp_loc.loc_end.pos_lnum
+    || Doc.will_break inside_comments_doc
+    || Doc.will_break parts_doc
   in
   Doc.breakable_group ~force_break
     (Doc.concat
        [
+         Doc.text "dict{";
+         inside_comments_doc;
          Doc.indent
            (Doc.concat
-              [
-                (if rows = [] then Doc.nil else Doc.soft_line);
-                Doc.join
-                  ~sep:(Doc.concat [Doc.text ","; Doc.line])
-                  (List.map
-                     (fun ((row, e) :
-                            (Longident.t Location.loc * Parsetree.expression)
-                            * Parsetree.expression) ->
-                       let doc = print_bs_object_row ~state row cmt_tbl in
-                       print_comments doc cmt_tbl e.pexp_loc)
-                     rows);
-              ]);
-         (if rows = [] then Doc.nil
+              [(if parts = [] then Doc.nil else Doc.soft_line); parts_doc]);
+         (if parts = [] then Doc.nil
           else Doc.concat [Doc.trailing_comma; Doc.soft_line]);
+         Doc.rbrace;
        ])
 
 and print_constructor_declarations ~state ~private_flag
@@ -1567,8 +1853,9 @@ and print_constructor_declarations ~state ~private_flag
 
 and print_constructor_declaration2 ~state i
     (cd : Parsetree.constructor_declaration) cmt_tbl =
+  let all_attrs = Ast_helper.Type.constructor_attributes cd in
   let comment_attrs, attrs =
-    ParsetreeViewer.partition_doc_comment_attributes cd.pcd_attributes
+    Parsetree_viewer.partition_doc_comment_attributes all_attrs
   in
   let comment_doc =
     match comment_attrs with
@@ -1579,7 +1866,7 @@ and print_constructor_declaration2 ~state i
   let attrs = print_attributes ~state attrs cmt_tbl in
   let is_dot_dot_dot = cd.pcd_name.txt = "..." in
   let bar =
-    if i > 0 || cd.pcd_attributes <> [] || is_dot_dot_dot then Doc.text "| "
+    if i > 0 || all_attrs <> [] || is_dot_dot_dot then Doc.text "| "
     else Doc.if_breaks (Doc.text "| ") Doc.nil
   in
   let constr_name =
@@ -1587,8 +1874,8 @@ and print_constructor_declaration2 ~state i
     print_comments doc cmt_tbl cd.pcd_name.loc
   in
   let constr_args =
-    print_constructor_arguments ~is_dot_dot_dot ~state ~indent:true cd.pcd_args
-      cmt_tbl
+    print_constructor_arguments ~is_dot_dot_dot ~name_loc:cd.pcd_name.loc ~state
+      ~indent:true cd.pcd_args cmt_tbl
   in
   let gadt =
     match cd.pcd_res with
@@ -1611,8 +1898,8 @@ and print_constructor_declaration2 ~state i
            ]);
     ]
 
-and print_constructor_arguments ?(is_dot_dot_dot = false) ~state ~indent
-    (cd_args : Parsetree.constructor_arguments) cmt_tbl =
+and print_constructor_arguments ?(is_dot_dot_dot = false) ~name_loc ~state
+    ~indent (cd_args : Parsetree.constructor_arguments) cmt_tbl =
   match cd_args with
   | Pcstr_tuple [] -> Doc.nil
   | Pcstr_tuple types ->
@@ -1641,7 +1928,7 @@ and print_constructor_arguments ?(is_dot_dot_dot = false) ~state ~indent
       Doc.concat
         [
           Doc.lparen;
-          (* manually inline the printRecordDeclaration, gives better layout *)
+          (* manually inline the print_record_declaration, gives better layout *)
           Doc.lbrace;
           Doc.indent
             (Doc.concat
@@ -1661,12 +1948,24 @@ and print_constructor_arguments ?(is_dot_dot_dot = false) ~state ~indent
           Doc.rparen;
         ]
     in
-    if indent then Doc.indent args else args
+    (* Like a record type declaration, keep the inline record multiline when
+       the first field starts on a later line than the constructor name. *)
+    let force_break =
+      match lds with
+      | first :: _ ->
+        name_loc.Location.loc_end.pos_lnum < get_field_start_line first
+      | [] -> false
+    in
+    Doc.breakable_group ~force_break (if indent then Doc.indent args else args)
 
 and print_label_declaration ?inline_record_definitions ~state
     (ld : Parsetree.label_declaration) cmt_tbl =
   let attrs =
-    print_attributes ~state ~loc:ld.pld_name.loc ld.pld_attributes cmt_tbl
+    (* The runtime name is held as a field rather than an attribute, so put its
+       surface syntax back. *)
+    print_attributes ~state ~loc:ld.pld_name.loc
+      (Ast_helper.Type.field_attributes ld)
+      cmt_tbl
   in
   let mutable_flag =
     match ld.pld_mutable with
@@ -1694,14 +1993,9 @@ and print_label_declaration ?inline_record_definitions ~state
 
 and print_typ_expr ?inline_record_definitions ~(state : State.t)
     (typ_expr : Parsetree.core_type) cmt_tbl =
-  let print_arrow ~arity typ_expr =
-    let max_arity =
-      match arity with
-      | Some arity -> arity
-      | None -> max_int
-    in
+  let print_arrow typ_expr =
     let attrs_before, args, return_type =
-      ParsetreeViewer.arrow_type ~max_arity typ_expr
+      Parsetree_viewer.arrow_type typ_expr
     in
     let return_type_needs_parens =
       match return_type.ptyp_desc with
@@ -1709,13 +2003,18 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
       | _ -> false
     in
     let return_doc =
-      let doc = print_typ_expr ~state return_type cmt_tbl in
+      let doc =
+        print_typ_expr ?inline_record_definitions ~state return_type cmt_tbl
+      in
       if return_type_needs_parens then Doc.concat [Doc.lparen; doc; Doc.rparen]
       else doc
     in
     match args with
     | [] -> Doc.nil
-    | [{attrs = []; lbl = Nolabel; typ}] ->
+    | [
+     (( Parg_type {attrs = []; lbl = Nolabel}
+      | Parg_fixed {attrs = []; lbl = Nolabel} ) as arg);
+    ] ->
       let has_attrs_before = not (attrs_before = []) in
       let attrs =
         if has_attrs_before then
@@ -1723,10 +2022,16 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
         else Doc.nil
       in
       let typ_doc =
-        let doc = print_typ_expr ~state typ cmt_tbl in
-        match typ.ptyp_desc with
-        | Ptyp_arrow _ | Ptyp_tuple _ | Ptyp_alias _ -> add_parens doc
-        | _ -> doc
+        match arg with
+        | Parg_type {typ} -> (
+          let doc =
+            print_typ_expr ?inline_record_definitions ~state typ cmt_tbl
+          in
+          match typ.ptyp_desc with
+          | Ptyp_arrow _ | Ptyp_tuple _ | Ptyp_alias _ -> add_parens doc
+          | _ -> doc)
+        | Parg_fixed _ ->
+          print_type_parameter ?inline_record_definitions ~state arg cmt_tbl
       in
       Doc.group
         (Doc.concat
@@ -1759,7 +2064,9 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
                    Doc.join
                      ~sep:(Doc.concat [Doc.comma; Doc.line])
                      (List.map
-                        (fun tp -> print_type_parameter ~state tp cmt_tbl)
+                        (fun tp ->
+                          print_type_parameter ?inline_record_definitions ~state
+                            tp cmt_tbl)
                         args);
                  ]);
             Doc.trailing_comma;
@@ -1787,7 +2094,9 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
           | Ptyp_arrow _ -> true
           | _ -> false
         in
-        let doc = print_typ_expr ~state typ cmt_tbl in
+        let doc =
+          print_typ_expr ?inline_record_definitions ~state typ cmt_tbl
+        in
         if needs_parens then Doc.concat [Doc.lparen; doc; Doc.rparen] else doc
       in
       Doc.concat
@@ -1797,7 +2106,7 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
     (* object printings *)
     | Ptyp_object (fields, open_flag) ->
       print_object ~state ~inline:false fields open_flag cmt_tbl
-    | Ptyp_arrow {arity} -> print_arrow ~arity typ_expr
+    | Ptyp_arrow _ -> print_arrow typ_expr
     | Ptyp_constr ({txt = Lident inline_record_name}, _)
       when inline_record_definitions
            |> find_inline_record_definition inline_record_name
@@ -1830,7 +2139,8 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
            [
              constr_name;
              Doc.less_than;
-             print_tuple_type ~state ~inline:true tuple cmt_tbl;
+             print_tuple_type ?inline_record_definitions ~state ~inline:true
+               tuple cmt_tbl;
              Doc.greater_than;
            ])
     | Ptyp_constr (longident_loc, constr_args) -> (
@@ -1859,7 +2169,9 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
                Doc.soft_line;
                Doc.greater_than;
              ]))
-    | Ptyp_tuple types -> print_tuple_type ~state ~inline:false types cmt_tbl
+    | Ptyp_tuple types ->
+      print_tuple_type ?inline_record_definitions ~state ~inline:false types
+        cmt_tbl
     | Ptyp_poly ([], typ) ->
       print_typ_expr ?inline_record_definitions ~state typ cmt_tbl
     | Ptyp_poly (string_locs, typ) ->
@@ -1873,7 +2185,7 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
                string_locs);
           Doc.dot;
           Doc.space;
-          print_typ_expr ~state typ cmt_tbl;
+          print_typ_expr ?inline_record_definitions ~state typ cmt_tbl;
         ]
     | Ptyp_package package_type ->
       print_package_type ~state ~print_module_keyword_and_parens:true
@@ -1883,9 +2195,22 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
         typ_expr.ptyp_loc.Location.loc_start.pos_lnum
         < typ_expr.ptyp_loc.loc_end.pos_lnum
       in
-      let print_row_field = function
+      let print_row_field i = function
         | Parsetree.Rtag ({txt; loc}, attrs, true, []) ->
-          let doc =
+          let comment_attrs, attrs =
+            Parsetree_viewer.partition_doc_comment_attributes attrs
+          in
+          let comment_doc =
+            match comment_attrs with
+            | [] -> Doc.nil
+            | comment_attrs ->
+              print_doc_comments ~sep:Doc.hard_line ~state cmt_tbl comment_attrs
+          in
+          let bar =
+            if i > 0 || comment_attrs <> [] then Doc.text "| "
+            else Doc.if_breaks (Doc.text "| ") Doc.nil
+          in
+          let tag_doc =
             Doc.group
               (Doc.concat
                  [
@@ -1893,37 +2218,65 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
                    Doc.concat [Doc.text "#"; print_poly_var_ident txt];
                  ])
           in
-          print_comments doc cmt_tbl loc
-        | Rtag ({txt}, attrs, truth, types) ->
-          let do_type t =
-            match t.Parsetree.ptyp_desc with
-            | Ptyp_tuple _ -> print_typ_expr ~state t cmt_tbl
-            | _ ->
-              Doc.concat
-                [Doc.lparen; print_typ_expr ~state t cmt_tbl; Doc.rparen]
+          Doc.concat [comment_doc; bar; print_comments tag_doc cmt_tbl loc]
+        | Rtag ({txt; loc}, attrs, truth, types) ->
+          let comment_attrs, attrs =
+            Parsetree_viewer.partition_doc_comment_attributes attrs
           in
-          let printed_types = List.map do_type types in
+          let comment_doc =
+            match comment_attrs with
+            | [] -> Doc.nil
+            | comment_attrs ->
+              print_doc_comments ~sep:Doc.hard_line ~state cmt_tbl comment_attrs
+          in
+          let bar =
+            if i > 0 || comment_attrs <> [] then Doc.text "| "
+            else Doc.if_breaks (Doc.text "| ") Doc.nil
+          in
+          let do_group {Location.txt = types} =
+            Doc.concat
+              [
+                Doc.lparen;
+                Doc.join
+                  ~sep:(Doc.concat [Doc.comma; Doc.line])
+                  (List.map
+                     (fun typ ->
+                       print_typ_expr ?inline_record_definitions ~state typ
+                         cmt_tbl)
+                     types);
+                Doc.rparen;
+              ]
+          in
+          let printed_types = List.map do_group types in
           let cases =
             Doc.join ~sep:(Doc.concat [Doc.line; Doc.text "& "]) printed_types
           in
           let cases =
             if truth then Doc.concat [Doc.line; Doc.text "& "; cases] else cases
           in
-          Doc.group
-            (Doc.concat
-               [
-                 print_attributes ~state attrs cmt_tbl;
-                 Doc.concat [Doc.text "#"; print_poly_var_ident txt];
-                 cases;
-               ])
-        | Rinherit core_type -> print_typ_expr ~state core_type cmt_tbl
+          let tag_doc =
+            Doc.group
+              (Doc.concat
+                 [
+                   print_attributes ~state attrs cmt_tbl;
+                   Doc.concat [Doc.text "#"; print_poly_var_ident txt];
+                   cases;
+                 ])
+          in
+          Doc.concat [comment_doc; bar; print_comments tag_doc cmt_tbl loc]
+        | Rinherit core_type ->
+          let bar =
+            if i > 0 then Doc.text "| "
+            else Doc.if_breaks (Doc.text "| ") Doc.nil
+          in
+          Doc.concat
+            [
+              bar;
+              print_typ_expr ?inline_record_definitions ~state core_type cmt_tbl;
+            ]
       in
-      let docs = List.map print_row_field row_fields in
-      let cases = Doc.join ~sep:(Doc.concat [Doc.line; Doc.text "| "]) docs in
-      let cases =
-        if docs = [] then cases
-        else Doc.concat [Doc.if_breaks (Doc.text "| ") Doc.nil; cases]
-      in
+      let docs = List.mapi print_row_field row_fields in
+      let cases = Doc.join ~sep:Doc.line docs in
       let opening_symbol =
         if closed_flag = Open then Doc.concat [Doc.greater_than; Doc.line]
         else if labels_opt = None then Doc.soft_line
@@ -1963,7 +2316,7 @@ and print_typ_expr ?inline_record_definitions ~(state : State.t)
     match typ_expr.ptyp_attributes with
     | _ :: _ as attrs when not should_print_its_own_attributes ->
       let doc_comment_attr, attrs =
-        ParsetreeViewer.partition_doc_comment_attributes attrs
+        Parsetree_viewer.partition_doc_comment_attributes attrs
       in
       let comment_doc =
         match doc_comment_attr with
@@ -2021,7 +2374,8 @@ and print_object ~state ~inline fields open_flag cmt_tbl =
   in
   if inline then doc else Doc.group doc
 
-and print_tuple_type ~state ~inline (types : Parsetree.core_type list) cmt_tbl =
+and print_tuple_type ?inline_record_definitions ~state ~inline
+    (types : Parsetree.core_type list) cmt_tbl =
   let tuple =
     Doc.concat
       [
@@ -2033,7 +2387,9 @@ and print_tuple_type ~state ~inline (types : Parsetree.core_type list) cmt_tbl =
                Doc.join
                  ~sep:(Doc.concat [Doc.comma; Doc.line])
                  (List.map
-                    (fun typexpr -> print_typ_expr ~state typexpr cmt_tbl)
+                    (fun typexpr ->
+                      print_typ_expr ?inline_record_definitions ~state typexpr
+                        cmt_tbl)
                     types);
              ]);
         Doc.trailing_comma;
@@ -2067,7 +2423,29 @@ and print_object_field ~state (field : Parsetree.object_field) cmt_tbl =
 (* es6 arrow type arg
  * type t = (~foo: string, ~bar: float=?, unit) => unit
  * i.e. ~foo: string, ~bar: float *)
-and print_type_parameter ~state {attrs; lbl; typ} cmt_tbl =
+and print_type_parameter ?inline_record_definitions ~state parameter cmt_tbl =
+  let attrs, lbl, value_doc, end_loc =
+    match parameter with
+    | Parsetree.Parg_type {attrs; lbl; typ} ->
+      ( attrs,
+        lbl,
+        print_typ_expr ?inline_record_definitions ~state typ cmt_tbl,
+        typ.ptyp_loc )
+    | Parsetree.Parg_fixed {attrs; lbl; value; loc} ->
+      (* Comments go around [@as(...) _], as for the [_] it is written with. *)
+      let loc = Ast_fixed_arg.underscore_loc loc in
+      let as_doc, _ =
+        print_attribute ~state
+          (Ast_fixed_arg.to_attribute {value with loc = Location.none})
+          cmt_tbl
+      in
+      ( attrs,
+        lbl,
+        print_comments
+          (Doc.group (Doc.concat [as_doc; Doc.space; Doc.text "_"]))
+          cmt_tbl loc,
+        loc )
+  in
   (* Converting .ml code to .res requires processing uncurried attributes *)
   let attrs = print_attributes ~state attrs cmt_tbl in
   let label =
@@ -2083,24 +2461,21 @@ and print_type_parameter ~state {attrs; lbl; typ} cmt_tbl =
     | Nolabel | Labelled _ -> Doc.nil
     | Optional _ -> Doc.text "=?"
   in
-  let loc = {(Asttypes.get_lbl_loc lbl) with loc_end = typ.ptyp_loc.loc_end} in
-  let doc =
-    Doc.group
-      (Doc.concat
-         [attrs; label; print_typ_expr ~state typ cmt_tbl; optional_indicator])
-  in
-  print_comments doc cmt_tbl loc
+  let loc = {(Asttypes.get_lbl_loc lbl) with loc_end = end_loc.loc_end} in
+  let doc = Doc.group (Doc.concat [attrs; label; value_doc]) in
+  (* [loc] ends before [=?]. *)
+  print_comments_before_marker doc cmt_tbl loc optional_indicator
 
 and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
     i =
   let has_unwrap = ref false in
   let attrs =
-    vb.pvb_attributes
+    Ast_helper.Vb.binding_attributes vb
     |> List.filter_map (function
-         | {Asttypes.txt = "let.unwrap"}, _ ->
-           has_unwrap := true;
-           None
-         | attr -> Some attr)
+      | {Asttypes.txt = "let.unwrap"}, _ ->
+        has_unwrap := true;
+        None
+      | attr -> Some attr)
   in
   let attrs = print_attributes ~state ~loc:vb.pvb_pat.ppat_loc attrs cmt_tbl in
   let header =
@@ -2110,14 +2485,75 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
   in
   match vb with
   | {
+   pvb_pat = pattern;
+   pvb_expr = expr;
+   pvb_constraint = Some {pvc_newtypes; pvc_type};
+  } ->
+    let newtypes =
+      Doc.join ~sep:Doc.space
+        (List.map
+           (fun ({Asttypes.txt; loc} : string Asttypes.loc) ->
+             print_comments (print_ident_like txt) cmt_tbl loc)
+           pvc_newtypes)
+    in
+    let pattern_doc = print_pattern ~state pattern cmt_tbl in
+    let typ_doc = print_typ_expr ~state pvc_type cmt_tbl in
+    let expr_doc =
+      print_expression_with_comments_and_parens ~state expr cmt_tbl
+    in
+    (* Keep `let f: type a. t = body` on one line up to the body's first
+       line break when it fits; otherwise break after `:` and `=`. The
+       attributes stay outside, so that [fits] measures from the `let`. *)
+    Doc.concat
+      [
+        attrs;
+        Doc.custom_layout
+          [
+            (* not a group: a group would be marked broken by the body's line
+               breaks, and [fits] would then accept a header that overflows *)
+            Doc.concat
+              [
+                header;
+                pattern_doc;
+                Doc.text ": type ";
+                newtypes;
+                Doc.dot;
+                Doc.space;
+                typ_doc;
+                Doc.text " = ";
+                expr_doc;
+              ];
+            Doc.group
+              (Doc.concat
+                 [
+                   header;
+                   pattern_doc;
+                   Doc.text ":";
+                   Doc.indent
+                     (Doc.concat
+                        [
+                          Doc.line;
+                          Doc.text "type ";
+                          newtypes;
+                          Doc.dot;
+                          Doc.space;
+                          typ_doc;
+                          Doc.text " =";
+                          Doc.line;
+                          expr_doc;
+                        ]);
+                 ]);
+          ];
+      ]
+  | {
    pvb_pat =
      {
        ppat_desc =
          Ppat_constraint (pattern, ({ptyp_desc = Ptyp_poly _} as pat_typ));
      };
-   pvb_expr = {pexp_desc = Pexp_newtype _} as expr;
+   pvb_expr = {pexp_desc = Pexp_fun {newtypes = _ :: _}} as expr;
   } -> (
-    let _, parameters, return_expr = ParsetreeViewer.fun_expr expr in
+    let _, parameters, return_expr = Parsetree_viewer.fun_expr expr in
     let abstract_type =
       match parameters with
       | [NewTypes {locs = vars}] ->
@@ -2150,7 +2586,8 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
                     Doc.concat
                       [
                         Doc.line;
-                        print_expression_with_comments ~state expr cmt_tbl;
+                        print_expression_with_comments_and_parens ~state expr
+                          cmt_tbl;
                       ];
                   ]);
            ])
@@ -2177,12 +2614,13 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
                     Doc.concat
                       [
                         Doc.line;
-                        print_expression_with_comments ~state expr cmt_tbl;
+                        print_expression_with_comments_and_parens ~state expr
+                          cmt_tbl;
                       ];
                   ]);
            ]))
   | _ ->
-    let opt_braces, expr = ParsetreeViewer.process_braces_attr vb.pvb_expr in
+    let opt_braces, expr = Parsetree_viewer.process_braces vb.pvb_expr in
     let printed_expr =
       let doc = print_expression_with_comments ~state vb.pvb_expr cmt_tbl in
       match Parens.expr vb.pvb_expr with
@@ -2190,39 +2628,40 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
       | Braced braces -> print_braces doc expr braces
       | Nothing -> doc
     in
+    let pattern_has_trailing_line_comment =
+      has_any_trailing_line_comment cmt_tbl vb.pvb_pat.ppat_loc
+    in
     let pattern_doc = print_pattern ~state vb.pvb_pat cmt_tbl in
+    let equal_doc =
+      if pattern_has_trailing_line_comment then
+        Doc.indent (Doc.concat [Doc.hard_line; Doc.equal])
+      else Doc.text " ="
+    in
     (*
      * we want to optimize the layout of one pipe:
-     *   let tbl = data->Js.Array2.reduce((map, curr) => {
+     *   let tbl = data->Array.reduce((map, curr) => {
      *     ...
      *   })
      * important is that we don't do this for multiple pipes:
      *   let decoratorTags =
      *     items
-     *     ->Js.Array2.filter(items => {items.category === Decorators})
-     *     ->Belt.Array.map(...)
+     *     ->Array.filter(items => {items.category === Decorators})
+     *     ->Array.map(...)
      * Multiple pipes chained together lend themselves more towards the last layout.
      *)
-    if ParsetreeViewer.is_single_pipe_expr vb.pvb_expr then
+    if Parsetree_viewer.is_single_pipe_expr vb.pvb_expr then
       Doc.custom_layout
         [
           Doc.group
             (Doc.concat
-               [
-                 attrs;
-                 header;
-                 pattern_doc;
-                 Doc.text " =";
-                 Doc.space;
-                 printed_expr;
-               ]);
+               [attrs; header; pattern_doc; equal_doc; Doc.space; printed_expr]);
           Doc.group
             (Doc.concat
                [
                  attrs;
                  header;
                  pattern_doc;
-                 Doc.text " =";
+                 equal_doc;
                  Doc.indent (Doc.concat [Doc.line; printed_expr]);
                ]);
         ]
@@ -2231,22 +2670,15 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
         match opt_braces with
         | Some _ -> false
         | _ -> (
-          ParsetreeViewer.is_binary_expression expr
+          Parsetree_viewer.is_binary_expression expr
           ||
           match vb.pvb_expr with
-          | {
-           pexp_attributes = [({Location.txt = "res.ternary"}, _)];
-           pexp_desc = Pexp_ifthenelse (if_expr, _, _);
-          } ->
-            ParsetreeViewer.is_binary_expression if_expr
-            || ParsetreeViewer.has_attributes if_expr.pexp_attributes
-          | {pexp_desc = Pexp_newtype _} -> false
-          | {pexp_attributes = [({Location.txt = "res.taggedTemplate"}, _)]} ->
-            false
+          | {pexp_attributes = []; pexp_desc = Pexp_ternary (if_expr, _, _)} ->
+            Parsetree_viewer.is_binary_expression if_expr
+            || if_expr.pexp_attributes <> []
+          | {pexp_desc = Pexp_tagged_template _} -> false
           | {pexp_desc = Pexp_jsx_element _} -> true
-          | e ->
-            ParsetreeViewer.has_attributes e.pexp_attributes
-            || ParsetreeViewer.is_array_access e)
+          | e -> e.pexp_attributes <> [] || Parsetree_viewer.is_array_access e)
       in
       Doc.group
         (Doc.concat
@@ -2254,7 +2686,7 @@ and print_value_binding ~state ~rec_flag (vb : Parsetree.value_binding) cmt_tbl
              attrs;
              header;
              pattern_doc;
-             Doc.text " =";
+             equal_doc;
              (if should_indent then
                 Doc.indent (Doc.concat [Doc.line; printed_expr])
               else Doc.concat [Doc.space; printed_expr]);
@@ -2328,16 +2760,60 @@ and print_extension ~state ~at_module_lvl (string_loc, payload) cmt_tbl =
   in
   Doc.group (Doc.concat [ext_name; print_payload ~state payload cmt_tbl])
 
+and print_pattern_args ~state (patterns : Parsetree.pattern list) cmt_tbl =
+  match patterns with
+  | [] -> Doc.nil
+  | [
+   {
+     ppat_loc;
+     ppat_desc = Ppat_construct ({txt = Longident.Lident "()"}, _);
+     ppat_attributes = [];
+   };
+  ] ->
+    Doc.concat [Doc.lparen; print_comments_inside cmt_tbl ppat_loc; Doc.rparen]
+  | [{ppat_desc = Ppat_tuple []; ppat_loc = loc}] ->
+    Doc.concat [Doc.lparen; print_comments_inside cmt_tbl loc; Doc.rparen]
+  | _ :: _ :: _ ->
+    Doc.concat
+      [
+        Doc.lparen;
+        Doc.indent
+          (Doc.concat
+             [
+               Doc.soft_line;
+               Doc.join
+                 ~sep:(Doc.concat [Doc.comma; Doc.line])
+                 (List.map
+                    (fun pat -> print_pattern ~state pat cmt_tbl)
+                    patterns);
+             ]);
+        Doc.trailing_comma;
+        Doc.soft_line;
+        Doc.rparen;
+      ]
+  | [arg] ->
+    let arg_doc = print_pattern ~state arg cmt_tbl in
+    let should_hug = Parsetree_viewer.is_huggable_pattern arg in
+    Doc.concat
+      [
+        Doc.lparen;
+        (if should_hug then arg_doc
+         else
+           Doc.concat
+             [
+               Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
+               Doc.trailing_comma;
+               Doc.soft_line;
+             ]);
+        Doc.rparen;
+      ]
+
 and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
   let pattern_without_attributes =
     match p.ppat_desc with
     | Ppat_any -> Doc.text "_"
     | Ppat_var var -> print_ident_like var.txt
-    | Ppat_constant c ->
-      let template_literal =
-        ParsetreeViewer.has_template_literal_attr p.ppat_attributes
-      in
-      print_constant ~template_literal c
+    | Ppat_constant c -> print_constant c
     | Ppat_tuple patterns ->
       Doc.group
         (Doc.concat
@@ -2387,12 +2863,12 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
         [Doc.text "list{"; print_comments_inside cmt_tbl p.ppat_loc; Doc.rbrace]
     | Ppat_construct ({txt = Longident.Lident "::"}, _) ->
       let patterns, tail =
-        ParsetreeViewer.collect_patterns_from_list_construct [] p
+        Parsetree_viewer.collect_patterns_from_list_construct [] p
       in
       let should_hug =
         match (patterns, tail) with
         | [pat], {ppat_desc = Ppat_construct ({txt = Longident.Lident "[]"}, _)}
-          when ParsetreeViewer.is_huggable_pattern pat ->
+          when Parsetree_viewer.is_huggable_pattern pat ->
           true
         | _ -> false
       in
@@ -2406,11 +2882,18 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
             (match tail.Parsetree.ppat_desc with
             | Ppat_construct ({txt = Longident.Lident "[]"}, _) -> Doc.nil
             | _ ->
-              let doc =
-                Doc.concat [Doc.text "..."; print_pattern ~state tail cmt_tbl]
+              (* Taken before [print_pattern] prints the other comments *)
+              let leading =
+                print_leading_comments Doc.nil cmt_tbl.leading tail.ppat_loc
               in
-              let tail = print_comments doc cmt_tbl tail.ppat_loc in
-              Doc.concat [Doc.text ","; Doc.line; tail]);
+              Doc.concat
+                [
+                  Doc.text ",";
+                  Doc.line;
+                  leading;
+                  Doc.text "...";
+                  print_pattern ~state tail cmt_tbl;
+                ]);
           ]
       in
       Doc.group
@@ -2427,139 +2910,62 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
                   ]);
              Doc.rbrace;
            ])
-    | Ppat_construct (constr_name, constructor_args) ->
+    | Ppat_construct (constr_name, {txt = constructor_args}) ->
       let constr_name = print_longident_location constr_name cmt_tbl in
-      let args_doc =
-        match constructor_args with
-        | None -> Doc.nil
-        | Some
-            {
-              ppat_loc;
-              ppat_desc = Ppat_construct ({txt = Longident.Lident "()"}, _);
-            } ->
-          Doc.concat
-            [Doc.lparen; print_comments_inside cmt_tbl ppat_loc; Doc.rparen]
-        | Some {ppat_desc = Ppat_tuple []; ppat_loc = loc} ->
-          Doc.concat [Doc.lparen; print_comments_inside cmt_tbl loc; Doc.rparen]
-        (* Some((1, 2) *)
-        | Some {ppat_desc = Ppat_tuple [({ppat_desc = Ppat_tuple _} as arg)]} ->
-          Doc.concat [Doc.lparen; print_pattern ~state arg cmt_tbl; Doc.rparen]
-        | Some {ppat_desc = Ppat_tuple patterns} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              Doc.indent
-                (Doc.concat
-                   [
-                     Doc.soft_line;
-                     Doc.join
-                       ~sep:(Doc.concat [Doc.comma; Doc.line])
-                       (List.map
-                          (fun pat -> print_pattern ~state pat cmt_tbl)
-                          patterns);
-                   ]);
-              Doc.trailing_comma;
-              Doc.soft_line;
-              Doc.rparen;
-            ]
-        | Some arg ->
-          let arg_doc = print_pattern ~state arg cmt_tbl in
-          let should_hug = ParsetreeViewer.is_huggable_pattern arg in
-          Doc.concat
-            [
-              Doc.lparen;
-              (if should_hug then arg_doc
-               else
-                 Doc.concat
-                   [
-                     Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
-                     Doc.trailing_comma;
-                     Doc.soft_line;
-                   ]);
-              Doc.rparen;
-            ]
-      in
+      let args_doc = print_pattern_args ~state constructor_args cmt_tbl in
       Doc.group (Doc.concat [constr_name; args_doc])
-    | Ppat_variant (label, None) ->
-      Doc.concat [Doc.text "#"; print_poly_var_ident label]
-    | Ppat_variant (label, variant_args) ->
+    | Ppat_variant (label, {txt = variant_args}) ->
       let variant_name =
         Doc.concat [Doc.text "#"; print_poly_var_ident label]
       in
-      let args_doc =
-        match variant_args with
-        | None -> Doc.nil
-        | Some {ppat_desc = Ppat_construct ({txt = Longident.Lident "()"}, _)}
-          ->
-          Doc.text "()"
-        | Some {ppat_desc = Ppat_tuple []; ppat_loc = loc} ->
-          Doc.concat [Doc.lparen; print_comments_inside cmt_tbl loc; Doc.rparen]
-        (* Some((1, 2) *)
-        | Some {ppat_desc = Ppat_tuple [({ppat_desc = Ppat_tuple _} as arg)]} ->
-          Doc.concat [Doc.lparen; print_pattern ~state arg cmt_tbl; Doc.rparen]
-        | Some {ppat_desc = Ppat_tuple patterns} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              Doc.indent
-                (Doc.concat
-                   [
-                     Doc.soft_line;
-                     Doc.join
-                       ~sep:(Doc.concat [Doc.comma; Doc.line])
-                       (List.map
-                          (fun pat -> print_pattern ~state pat cmt_tbl)
-                          patterns);
-                   ]);
-              Doc.trailing_comma;
-              Doc.soft_line;
-              Doc.rparen;
-            ]
-        | Some arg ->
-          let arg_doc = print_pattern ~state arg cmt_tbl in
-          let should_hug = ParsetreeViewer.is_huggable_pattern arg in
-          Doc.concat
-            [
-              Doc.lparen;
-              (if should_hug then arg_doc
-               else
-                 Doc.concat
-                   [
-                     Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
-                     Doc.trailing_comma;
-                     Doc.soft_line;
-                   ]);
-              Doc.rparen;
-            ]
-      in
+      let args_doc = print_pattern_args ~state variant_args cmt_tbl in
       Doc.group (Doc.concat [variant_name; args_doc])
-    | Ppat_type ident
-      when ParsetreeViewer.has_res_pat_variant_spread_attribute
-             p.ppat_attributes ->
+    | Ppat_variant_spread ident ->
       Doc.concat [Doc.text "..."; print_ident_path ident cmt_tbl]
     | Ppat_type ident ->
       Doc.concat [Doc.text "#..."; print_ident_path ident cmt_tbl]
-    | Ppat_record (rows, _)
-      when ParsetreeViewer.has_dict_pattern_attribute p.ppat_attributes ->
+    | Ppat_dict [] ->
       Doc.concat
-        [
-          Doc.text "dict{";
-          Doc.indent
-            (Doc.concat
-               [
-                 Doc.soft_line;
-                 Doc.join
-                   ~sep:(Doc.concat [Doc.text ","; Doc.line])
-                   (Ext_list.map rows (fun row ->
-                        print_pattern_dict_row ~state row cmt_tbl));
-               ]);
-          Doc.if_breaks (Doc.text ",") Doc.nil;
-          Doc.soft_line;
-          Doc.rbrace;
-        ]
-    | Ppat_record ([], Open) ->
+        [Doc.text "dict{"; print_comments_inside cmt_tbl p.ppat_loc; Doc.rbrace]
+    | Ppat_dict rows ->
+      (* Its own group, as when it was a record pattern with an attribute *)
+      Doc.group
+        (Doc.concat
+           [
+             Doc.text "dict{";
+             Doc.indent
+               (Doc.concat
+                  [
+                    Doc.soft_line;
+                    Doc.join
+                      ~sep:(Doc.concat [Doc.text ","; Doc.line])
+                      (Ext_list.map rows (fun row ->
+                           print_pattern_dict_row ~state row cmt_tbl));
+                  ]);
+             Doc.if_breaks (Doc.text ",") Doc.nil;
+             Doc.soft_line;
+             Doc.rbrace;
+           ])
+    | Ppat_record ([], Open, None) ->
       Doc.concat [Doc.lbrace; Doc.text "_"; Doc.rbrace]
-    | Ppat_record (rows, open_flag) ->
+    | Ppat_record (rows, open_flag, rest) ->
+      let print_rest_pattern rest_pat =
+        let doc =
+          match rest_pat.Parsetree.rest_type with
+          | Some typ ->
+            Doc.concat
+              [
+                Doc.text "...";
+                print_typ_expr ~state typ cmt_tbl;
+                Doc.text " as ";
+                print_string_loc rest_pat.rest_name cmt_tbl;
+              ]
+          | None ->
+            Doc.concat
+              [Doc.text "..."; print_string_loc rest_pat.rest_name cmt_tbl]
+        in
+        print_comments doc cmt_tbl rest_pat.rest_loc
+      in
       Doc.group
         (Doc.concat
            [
@@ -2574,9 +2980,19 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
                          (fun row ->
                            print_pattern_record_row ~state row cmt_tbl)
                          rows);
-                    (match open_flag with
-                    | Open -> Doc.concat [Doc.text ","; Doc.line; Doc.text "_"]
-                    | Closed -> Doc.nil);
+                    (match rest with
+                    | Some rest_pat ->
+                      Doc.concat
+                        [
+                          (if rows <> [] then Doc.concat [Doc.text ","; Doc.line]
+                           else Doc.nil);
+                          print_rest_pattern rest_pat;
+                        ]
+                    | None -> (
+                      match open_flag with
+                      | Open ->
+                        Doc.concat [Doc.text ","; Doc.line; Doc.text "_"]
+                      | Closed -> Doc.nil));
                   ]);
              Doc.if_breaks (Doc.text ",") Doc.nil;
              Doc.soft_line;
@@ -2595,7 +3011,7 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
       Doc.group (Doc.concat [Doc.text "exception"; Doc.line; pat])
     | Ppat_or _ ->
       (* Blue | Red | Green -> [Blue; Red; Green] *)
-      let or_chain = ParsetreeViewer.collect_or_pattern_chain p in
+      let or_chain = Parsetree_viewer.collect_or_pattern_chain p in
       let docs =
         List.mapi
           (fun i pat ->
@@ -2624,7 +3040,8 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
       let needs_parens =
         match p.ppat_desc with
         | Ppat_or (_, _) | Ppat_alias (_, _) -> true
-        | _ -> false
+        (* Attributes before [x as z] belong to the alias *)
+        | _ -> p.ppat_attributes <> []
       in
       let rendered_pattern =
         let p = print_pattern ~state p cmt_tbl in
@@ -2666,7 +3083,6 @@ and print_pattern ~state (p : Parsetree.pattern) cmt_tbl =
         ]
     | Ppat_interval (a, b) ->
       Doc.concat [print_constant a; Doc.text " .. "; print_constant b]
-    | Ppat_open _ -> Doc.nil
   in
   let doc =
     match p.ppat_attributes with
@@ -2710,7 +3126,7 @@ and print_pattern_record_row ~state row cmt_tbl =
            [
              print_lident_path longident cmt_tbl;
              Doc.text ":";
-             (if ParsetreeViewer.is_huggable_pattern pattern then
+             (if Parsetree_viewer.is_huggable_pattern pattern then
                 Doc.concat [Doc.space; rhs_doc]
               else Doc.indent (Doc.concat [Doc.line; rhs_doc]));
            ])
@@ -2718,11 +3134,9 @@ and print_pattern_record_row ~state row cmt_tbl =
     print_comments doc cmt_tbl loc_for_comments
 
 and print_pattern_dict_row ~state
-    ({lid = longident; x = pattern; opt} :
-      Parsetree.pattern Parsetree.record_element) cmt_tbl =
-  let loc_for_comments =
-    {longident.loc with loc_end = pattern.ppat_loc.loc_end}
-  in
+    ({pdp_key = key; pdp_pattern = pattern; pdp_optional = opt} :
+      Parsetree.dict_pattern_entry) cmt_tbl =
+  let loc_for_comments = {key.loc with loc_end = pattern.ppat_loc.loc_end} in
   let rhs_doc =
     let doc = print_pattern ~state pattern cmt_tbl in
     let doc =
@@ -2731,7 +3145,10 @@ and print_pattern_dict_row ~state
     if opt then Doc.concat [Doc.text "?"; doc] else doc
   in
   let lbl_doc =
-    Doc.concat [Doc.text "\""; print_longident longident.txt; Doc.text "\""]
+    print_comments
+      (Doc.concat
+         [Doc.text "\""; print_longident (Lident key.txt); Doc.text "\""])
+      cmt_tbl key.loc
   in
   let doc =
     Doc.group
@@ -2739,7 +3156,7 @@ and print_pattern_dict_row ~state
          [
            lbl_doc;
            Doc.text ":";
-           (if ParsetreeViewer.is_huggable_pattern pattern then
+           (if Parsetree_viewer.is_huggable_pattern pattern then
               Doc.concat [Doc.space; rhs_doc]
             else Doc.indent (Doc.concat [Doc.line; rhs_doc]));
          ])
@@ -2750,6 +3167,90 @@ and print_expression_with_comments ~state expr cmt_tbl : Doc.t =
   let doc = print_expression ~state expr cmt_tbl in
   print_comments doc cmt_tbl expr.Parsetree.pexp_loc
 
+and print_expression_with_comments_and_parens ~state expr cmt_tbl =
+  let doc = print_expression_with_comments ~state expr cmt_tbl in
+  match Parens.expr expr with
+  | Parens.Parenthesized -> add_parens doc
+  | Braced braces -> print_braces doc expr braces
+  | Nothing -> doc
+
+and print_expression_args ~state (args : Parsetree.expression list) cmt_tbl =
+  let print_arg expr =
+    let doc = print_expression_with_comments ~state expr cmt_tbl in
+    match Parens.expr_allowing_coercion expr with
+    | Parens.Parenthesized -> add_parens doc
+    | Braced braces -> print_braces doc expr braces
+    | Nothing -> doc
+  in
+  match args with
+  | [] -> Doc.nil
+  | [{pexp_desc = Pexp_construct ({txt = Longident.Lident "()"}, _)}] ->
+    Doc.text "()"
+  | _ :: _ :: _ ->
+    Doc.concat
+      [
+        Doc.lparen;
+        Doc.indent
+          (Doc.concat
+             [
+               Doc.soft_line;
+               Doc.join
+                 ~sep:(Doc.concat [Doc.comma; Doc.line])
+                 (List.map print_arg args);
+             ]);
+        Doc.trailing_comma;
+        Doc.soft_line;
+        Doc.rparen;
+      ]
+  | [arg] ->
+    let arg_doc = print_arg arg in
+    let should_hug = Parsetree_viewer.is_huggable_expression arg in
+    Doc.concat
+      [
+        Doc.lparen;
+        (if should_hug then arg_doc
+         else
+           Doc.concat
+             [
+               Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
+               Doc.trailing_comma;
+               Doc.soft_line;
+             ]);
+        Doc.rparen;
+      ]
+
+(* The operand of [switch], [try], [if], [while] or a loop, which is followed
+   by more code on the same line. A line comment still pending at its end
+   would move after that code, into the block, so the operand goes into
+   parentheses with the comment before the [)]. *)
+and print_operand_before_brace doc =
+  if Doc.has_pending_line_suffix doc then add_operand_parens doc else doc
+
+(* An operand followed by a block, see [print_operand_before_brace], with the
+   parentheses or braces it needs *)
+and print_block_operand ~state expr cmt_tbl =
+  let doc = print_expression_with_comments ~state expr cmt_tbl in
+  print_operand_before_brace
+    (match Parens.expr expr with
+    | Parens.Parenthesized -> add_operand_parens doc
+    | Braced braces -> print_braces doc expr braces
+    | Nothing -> doc)
+
+(* Parentheses around such an operand, or around one that needs them, such as
+   a coercion. They break when a line comment is still pending at the end of
+   the operand, so that the comment stays before the [)]. *)
+and add_operand_parens doc =
+  if Doc.has_pending_line_suffix doc then
+    Doc.breakable_group ~force_break:true
+      (Doc.concat
+         [
+           Doc.lparen;
+           Doc.indent (Doc.concat [Doc.soft_line; doc]);
+           Doc.soft_line;
+           Doc.rparen;
+         ])
+  else add_parens doc
+
 and print_if_chain ~state pexp_attributes ifs else_expr cmt_tbl =
   let if_docs =
     Doc.join ~sep:Doc.space
@@ -2757,53 +3258,32 @@ and print_if_chain ~state pexp_attributes ifs else_expr cmt_tbl =
          (fun i (outer_loc, if_expr, then_expr) ->
            let if_txt = if i > 0 then Doc.text "else if " else Doc.text "if " in
            let doc =
-             match if_expr with
-             | ParsetreeViewer.If if_expr ->
-               let condition =
-                 if ParsetreeViewer.is_block_expr if_expr then
-                   print_expression_block ~state ~braces:true if_expr cmt_tbl
-                 else
-                   let doc =
-                     print_expression_with_comments ~state if_expr cmt_tbl
-                   in
-                   match Parens.expr if_expr with
-                   | Parens.Parenthesized -> add_parens doc
-                   | Braced braces -> print_braces doc if_expr braces
-                   | Nothing -> Doc.if_breaks (add_parens doc) doc
-               in
-               Doc.concat
-                 [
-                   if_txt;
-                   Doc.group condition;
-                   Doc.space;
-                   (let then_expr =
-                      match ParsetreeViewer.process_braces_attr then_expr with
-                      (* This case only happens when coming from Reason, we strip braces *)
-                      | Some _, expr -> expr
-                      | _ -> then_expr
-                    in
-                    print_expression_block ~state ~braces:true then_expr cmt_tbl);
-                 ]
-             | IfLet (pattern, condition_expr) ->
-               let condition_doc =
+             let condition =
+               if Parsetree_viewer.is_block_expr if_expr then
+                 print_expression_block ~state ~braces:true if_expr cmt_tbl
+               else
                  let doc =
-                   print_expression_with_comments ~state condition_expr cmt_tbl
+                   print_expression_with_comments ~state if_expr cmt_tbl
                  in
-                 match Parens.expr condition_expr with
-                 | Parens.Parenthesized -> add_parens doc
-                 | Braced braces -> print_braces doc condition_expr braces
-                 | Nothing -> doc
-               in
-               Doc.concat
-                 [
-                   if_txt;
-                   Doc.text "let ";
-                   print_pattern ~state pattern cmt_tbl;
-                   Doc.text " = ";
-                   condition_doc;
-                   Doc.space;
-                   print_expression_block ~state ~braces:true then_expr cmt_tbl;
-                 ]
+                 match Parens.expr if_expr with
+                 | Parens.Parenthesized -> add_operand_parens doc
+                 | Braced braces -> print_braces doc if_expr braces
+                 | Nothing -> Doc.if_breaks (add_parens doc) doc
+             in
+             Doc.concat
+               [
+                 if_txt;
+                 print_operand_before_brace (Doc.group condition);
+                 Doc.space;
+                 (let then_expr =
+                    match Parsetree_viewer.process_braces then_expr with
+                    (* Redundant braces, as in [if c { {y} }]: the branch is
+                       printed in the if's own braces, so these are dropped *)
+                    | Some _, expr -> expr
+                    | _ -> then_expr
+                  in
+                  print_expression_block ~state ~braces:true then_expr cmt_tbl);
+               ]
            in
            print_leading_comments doc cmt_tbl.leading outer_loc)
          ifs)
@@ -2812,109 +3292,101 @@ and print_if_chain ~state pexp_attributes ifs else_expr cmt_tbl =
     match else_expr with
     | None -> Doc.nil
     | Some expr ->
+      let _, expr = Parsetree_viewer.process_braces expr in
       Doc.concat
         [
           Doc.text " else ";
           print_expression_block ~state ~braces:true expr cmt_tbl;
         ]
   in
-  let attrs = ParsetreeViewer.filter_fragile_match_attributes pexp_attributes in
-  Doc.concat [print_attributes ~state attrs cmt_tbl; if_docs; else_doc]
+  Doc.concat
+    [print_attributes ~state pexp_attributes cmt_tbl; if_docs; else_doc]
+
+and print_assignment_rhs ~operator rhs rhs_doc =
+  (* Delimited expressions handle their own indentation. Binary expressions
+     and switches can break after the assignment operator. *)
+  let should_indent =
+    (not (Parsetree_viewer.is_braced_expr rhs))
+    && (Parsetree_viewer.is_binary_expression rhs
+       ||
+       match rhs.pexp_desc with
+       | Pexp_match _ -> true
+       | _ -> false)
+  in
+  Doc.concat
+    [
+      Doc.text operator;
+      (if should_indent then
+         Doc.group (Doc.indent (Doc.concat [Doc.line; rhs_doc]))
+       else Doc.concat [Doc.space; rhs_doc]);
+    ]
+
+and print_object_set_expr ~state obj member rhs cmt_tbl =
+  let rhs_doc =
+    let doc = print_expression_with_comments ~state rhs cmt_tbl in
+    match Parens.expr rhs with
+    | Parens.Parenthesized -> add_parens doc
+    | Braced braces -> print_braces doc rhs braces
+    | Nothing -> doc
+  in
+  Doc.group
+    (Doc.concat
+       [
+         print_object_get_doc ~state obj member cmt_tbl;
+         print_assignment_rhs ~operator:" =" rhs rhs_doc;
+       ])
+
+and print_object_get_doc ~state parent_expr (label : string Location.loc)
+    cmt_tbl =
+  let parent_doc =
+    let doc = print_expression_with_comments ~state parent_expr cmt_tbl in
+    match Parens.unary_expr_operand parent_expr with
+    | Parens.Parenthesized -> add_parens doc
+    | Braced braces -> print_braces doc parent_expr braces
+    | Nothing -> doc
+  in
+  let member =
+    let member_doc = print_comments (Doc.text label.txt) cmt_tbl label.loc in
+    Doc.concat [Doc.text "\""; member_doc; Doc.text "\""]
+  in
+  Doc.group (Doc.concat [parent_doc; Doc.lbracket; member; Doc.rbracket])
 
 and print_expression ~state (e : Parsetree.expression) cmt_tbl =
-  let print_arrow e =
-    let async, parameters, return_expr = ParsetreeViewer.fun_expr e in
-    let attrs_on_arrow = e.pexp_attributes in
-    let return_expr, typ_constraint =
-      match return_expr.pexp_desc with
-      | Pexp_constraint (expr, typ) ->
-        ( {
-            expr with
-            pexp_attributes =
-              List.concat [expr.pexp_attributes; return_expr.pexp_attributes];
-          },
-          Some typ )
-      | _ -> (return_expr, None)
-    in
-    let has_constraint =
-      match typ_constraint with
-      | Some _ -> true
-      | None -> false
-    in
-    let parameters_doc =
-      print_expr_fun_parameters ~state ~in_callback:NoCallback ~async
-        ~has_constraint parameters cmt_tbl
-    in
-    let return_expr_doc =
-      let opt_braces, _ = ParsetreeViewer.process_braces_attr return_expr in
-      let should_inline =
-        match (return_expr.pexp_desc, opt_braces) with
-        | _, Some _ -> true
-        | ( ( Pexp_array _ | Pexp_tuple _
-            | Pexp_construct (_, Some _)
-            | Pexp_record _ ),
-            _ ) ->
-          true
-        | _ -> false
-      in
-      let should_indent =
-        match return_expr.pexp_desc with
-        | Pexp_sequence _ | Pexp_let _ | Pexp_letmodule _ | Pexp_letexception _
-        | Pexp_open _
-        | Pexp_jsx_element (Jsx_fragment _) ->
-          false
-        | _ -> true
-      in
-      let return_doc =
-        let doc = print_expression_with_comments ~state return_expr cmt_tbl in
-        match Parens.expr return_expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc return_expr braces
-        | Nothing -> doc
-      in
-      if should_inline then Doc.concat [Doc.space; return_doc]
-      else
-        Doc.group
-          (if should_indent then Doc.indent (Doc.concat [Doc.line; return_doc])
-           else Doc.concat [Doc.space; return_doc])
-    in
-    let typ_constraint_doc =
-      match typ_constraint with
-      | Some typ ->
-        let typ_doc =
-          let doc = print_typ_expr ~state typ cmt_tbl in
-          if Parens.arrow_return_typ_expr typ then add_parens doc else doc
-        in
-        Doc.concat [Doc.text ": "; typ_doc]
-      | _ -> Doc.nil
-    in
-    let attrs = print_attributes ~state attrs_on_arrow cmt_tbl in
-    Doc.group
-      (Doc.concat
-         [
-           attrs;
-           parameters_doc;
-           typ_constraint_doc;
-           Doc.text " =>";
-           return_expr_doc;
-         ])
+  let force_pipe_breaks =
+    match e.pexp_desc with
+    | Pexp_braces {expr = inner; braces_loc} ->
+      braces_loc.loc_start.pos_lnum + 1 < inner.pexp_loc.loc_start.pos_lnum
+    | _ -> false
   in
+  let rec unwrap_braces_with_attributes attrs (e : Parsetree.expression) =
+    match e.pexp_desc with
+    | Pexp_braces {expr = inner} ->
+      unwrap_braces_with_attributes (attrs @ e.pexp_attributes) inner
+    | _ when attrs = [] -> e
+    | _ -> {e with pexp_attributes = attrs @ e.pexp_attributes}
+  in
+  let e = unwrap_braces_with_attributes [] e in
   let printed_expression =
     match e.pexp_desc with
+    | Pexp_braces {expr = inner} -> print_expression ~state inner cmt_tbl
     | Pexp_fun
         {
-          arg_label = Nolabel;
-          default = None;
-          lhs = {ppat_desc = Ppat_var {txt = "__x"}};
-          rhs = {pexp_desc = Pexp_apply _};
+          params =
+            [
+              {
+                p_lbl = Nolabel;
+                p_default = None;
+                p_pat = {ppat_desc = Ppat_var {txt = "__x"}};
+              };
+            ];
+          body = {pexp_desc = Pexp_apply _};
         } ->
       (* (__x) => f(a, __x, c) -----> f(a, _, c)  *)
       print_expression_with_comments ~state
-        (ParsetreeViewer.rewrite_underscore_apply e)
+        (Parsetree_viewer.rewrite_underscore_apply e)
         cmt_tbl
-    | Pexp_fun _ | Pexp_newtype _ -> print_arrow e
-    | Parsetree.Pexp_constant c ->
-      print_constant ~template_literal:(ParsetreeViewer.is_template_literal e) c
+    | Pexp_fun _ -> print_pexp_fun ~state ~in_callback:NoCallback e cmt_tbl
+    | Parsetree.Pexp_constant c -> print_constant c
     | Pexp_jsx_element
         (Jsx_fragment
            {
@@ -2946,7 +3418,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
       Doc.concat
         [Doc.text "list{"; print_comments_inside cmt_tbl e.pexp_loc; Doc.rbrace]
     | Pexp_construct ({txt = Longident.Lident "::"}, _) ->
-      let expressions, spread = ParsetreeViewer.collect_list_expressions e in
+      let expressions, spread = Parsetree_viewer.collect_list_expressions e in
       let spread_doc =
         match spread with
         | Some expr ->
@@ -2954,12 +3426,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
             [
               Doc.text ",";
               Doc.line;
-              Doc.dotdotdot;
-              (let doc = print_expression_with_comments ~state expr cmt_tbl in
-               match Parens.expr expr with
-               | Parens.Parenthesized -> add_parens doc
-               | Braced braces -> print_braces doc expr braces
-               | Nothing -> doc);
+              print_spread_with_comments ~state expr cmt_tbl;
             ]
         | None -> Doc.nil
       in
@@ -2978,7 +3445,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                            let doc =
                              print_expression_with_comments ~state expr cmt_tbl
                            in
-                           match Parens.expr expr with
+                           match Parens.expr_allowing_coercion expr with
                            | Parens.Parenthesized -> add_parens doc
                            | Braced braces -> print_braces doc expr braces
                            | Nothing -> doc)
@@ -2989,75 +3456,14 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
              Doc.soft_line;
              Doc.rbrace;
            ])
-    | Pexp_construct (longident_loc, args) ->
+    | Pexp_construct (longident_loc, {txt = args}) ->
       let constr = print_longident_location longident_loc cmt_tbl in
-      let args =
-        match args with
-        | None -> Doc.nil
-        | Some {pexp_desc = Pexp_construct ({txt = Longident.Lident "()"}, _)}
-          ->
-          Doc.text "()"
-        (* Some((1, 2)) *)
-        | Some {pexp_desc = Pexp_tuple [({pexp_desc = Pexp_tuple _} as arg)]} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              (let doc = print_expression_with_comments ~state arg cmt_tbl in
-               match Parens.expr arg with
-               | Parens.Parenthesized -> add_parens doc
-               | Braced braces -> print_braces doc arg braces
-               | Nothing -> doc);
-              Doc.rparen;
-            ]
-        | Some {pexp_desc = Pexp_tuple args} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              Doc.indent
-                (Doc.concat
-                   [
-                     Doc.soft_line;
-                     Doc.join
-                       ~sep:(Doc.concat [Doc.comma; Doc.line])
-                       (List.map
-                          (fun expr ->
-                            let doc =
-                              print_expression_with_comments ~state expr cmt_tbl
-                            in
-                            match Parens.expr expr with
-                            | Parens.Parenthesized -> add_parens doc
-                            | Braced braces -> print_braces doc expr braces
-                            | Nothing -> doc)
-                          args);
-                   ]);
-              Doc.trailing_comma;
-              Doc.soft_line;
-              Doc.rparen;
-            ]
-        | Some arg ->
-          let arg_doc =
-            let doc = print_expression_with_comments ~state arg cmt_tbl in
-            match Parens.expr arg with
-            | Parens.Parenthesized -> add_parens doc
-            | Braced braces -> print_braces doc arg braces
-            | Nothing -> doc
-          in
-          let should_hug = ParsetreeViewer.is_huggable_expression arg in
-          Doc.concat
-            [
-              Doc.lparen;
-              (if should_hug then arg_doc
-               else
-                 Doc.concat
-                   [
-                     Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
-                     Doc.trailing_comma;
-                     Doc.soft_line;
-                   ]);
-              Doc.rparen;
-            ]
-      in
+      let args = print_expression_args ~state args cmt_tbl in
       Doc.group (Doc.concat [constr; args])
+    | Pexp_ident ({txt = Longident.Lident "_"} as path) ->
+      (* The `_` placeholder of underscore apply sugar, see
+         [Parsetree_viewer.rewrite_underscore_apply]. *)
+      print_comments (Doc.text "_") cmt_tbl path.loc
     | Pexp_ident path -> print_lident_path path cmt_tbl
     | Pexp_tuple exprs ->
       Doc.group
@@ -3075,7 +3481,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                            let doc =
                              print_expression_with_comments ~state expr cmt_tbl
                            in
-                           match Parens.expr expr with
+                           match Parens.expr_allowing_coercion expr with
                            | Parens.Parenthesized -> add_parens doc
                            | Braced braces -> print_braces doc expr braces
                            | Nothing -> doc)
@@ -3104,7 +3510,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                            let doc =
                              print_expression_with_comments ~state expr cmt_tbl
                            in
-                           match Parens.expr expr with
+                           match Parens.expr_allowing_coercion expr with
                            | Parens.Parenthesized -> add_parens doc
                            | Braced braces -> print_braces doc expr braces
                            | Nothing -> doc)
@@ -3114,76 +3520,11 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
              Doc.soft_line;
              Doc.rbracket;
            ])
-    | Pexp_variant (label, args) ->
+    | Pexp_variant (label, {txt = args}) ->
       let variant_name =
         Doc.concat [Doc.text "#"; print_poly_var_ident label]
       in
-      let args =
-        match args with
-        | None -> Doc.nil
-        | Some {pexp_desc = Pexp_construct ({txt = Longident.Lident "()"}, _)}
-          ->
-          Doc.text "()"
-        (* #poly((1, 2) *)
-        | Some {pexp_desc = Pexp_tuple [({pexp_desc = Pexp_tuple _} as arg)]} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              (let doc = print_expression_with_comments ~state arg cmt_tbl in
-               match Parens.expr arg with
-               | Parens.Parenthesized -> add_parens doc
-               | Braced braces -> print_braces doc arg braces
-               | Nothing -> doc);
-              Doc.rparen;
-            ]
-        | Some {pexp_desc = Pexp_tuple args} ->
-          Doc.concat
-            [
-              Doc.lparen;
-              Doc.indent
-                (Doc.concat
-                   [
-                     Doc.soft_line;
-                     Doc.join
-                       ~sep:(Doc.concat [Doc.comma; Doc.line])
-                       (List.map
-                          (fun expr ->
-                            let doc =
-                              print_expression_with_comments ~state expr cmt_tbl
-                            in
-                            match Parens.expr expr with
-                            | Parens.Parenthesized -> add_parens doc
-                            | Braced braces -> print_braces doc expr braces
-                            | Nothing -> doc)
-                          args);
-                   ]);
-              Doc.trailing_comma;
-              Doc.soft_line;
-              Doc.rparen;
-            ]
-        | Some arg ->
-          let arg_doc =
-            let doc = print_expression_with_comments ~state arg cmt_tbl in
-            match Parens.expr arg with
-            | Parens.Parenthesized -> add_parens doc
-            | Braced braces -> print_braces doc arg braces
-            | Nothing -> doc
-          in
-          let should_hug = ParsetreeViewer.is_huggable_expression arg in
-          Doc.concat
-            [
-              Doc.lparen;
-              (if should_hug then arg_doc
-               else
-                 Doc.concat
-                   [
-                     Doc.indent (Doc.concat [Doc.soft_line; arg_doc]);
-                     Doc.trailing_comma;
-                     Doc.soft_line;
-                   ]);
-              Doc.rparen;
-            ]
-      in
+      let args = print_expression_args ~state args cmt_tbl in
       Doc.group (Doc.concat [variant_name; args])
     | Pexp_record (rows, spread_expr) ->
       if rows = [] then
@@ -3203,7 +3544,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
               Doc.concat
                 [
                   Doc.dotdotdot;
-                  (match Parens.expr expr with
+                  (match Parens.expr_allowing_coercion expr with
                   | Parens.Parenthesized -> add_parens doc
                   | Braced braces -> print_braces doc expr braces
                   | Nothing -> doc);
@@ -3223,7 +3564,14 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
          *   b: 2,
          *  }` -> record is written on multiple lines, break the group *)
         let force_break =
-          e.pexp_loc.loc_start.pos_lnum < e.pexp_loc.loc_end.pos_lnum
+          match (spread_expr, rows) with
+          | Some expr, _ ->
+            (* If there's a spread, compare with spread expression's location *)
+            e.pexp_loc.loc_start.pos_lnum < expr.pexp_loc.loc_start.pos_lnum
+          | None, first_row :: _ ->
+            (* Otherwise, compare with the first row's location *)
+            e.pexp_loc.loc_start.pos_lnum < first_row.lid.loc.loc_start.pos_lnum
+          | None, [] -> false
         in
         let punning_allowed =
           match (spread_expr, rows) with
@@ -3251,70 +3599,74 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                Doc.soft_line;
                Doc.rbrace;
              ])
-    | Pexp_extension extension -> (
-      match extension with
-      | ( {txt = "obj"},
-          PStr
-            [
-              {
-                pstr_loc = loc;
-                pstr_desc = Pstr_eval ({pexp_desc = Pexp_record (rows, _)}, []);
-              };
-            ] ) ->
-        (* If the object is written over multiple lines, break automatically
-         * `let x = {"a": 1, "b": 3}` -> same line, break when line-width exceeded
-         * `let x = {
-         *   "a": 1,
-         *   "b": 2,
-         *  }` -> object is written on multiple lines, break the group *)
-        let force_break = loc.loc_start.pos_lnum < loc.loc_end.pos_lnum in
-        Doc.breakable_group ~force_break
-          (Doc.concat
-             [
-               Doc.lbrace;
-               Doc.indent
-                 (Doc.concat
-                    [
-                      Doc.soft_line;
-                      Doc.join
-                        ~sep:(Doc.concat [Doc.text ","; Doc.line])
-                        (Ext_list.map rows (fun {lid; x = e} ->
-                             print_bs_object_row ~state (lid, e) cmt_tbl));
-                    ]);
-               Doc.trailing_comma;
-               Doc.soft_line;
-               Doc.rbrace;
-             ])
-      | ( {txt = "re"},
-          PStr
-            [
-              {
-                pstr_desc =
-                  Pstr_eval
-                    ({pexp_desc = Pexp_constant (Pconst_string (expr, _))}, []);
-              };
-            ] ) ->
-        Doc.text expr
-      | extension ->
-        print_extension ~state ~at_module_lvl:false extension cmt_tbl)
-    | Pexp_apply
-        {funct = e; args = [(Nolabel, {pexp_desc = Pexp_array sub_lists})]}
-      when ParsetreeViewer.is_spread_belt_array_concat e ->
-      print_belt_array_concat_apply ~state sub_lists cmt_tbl
-    | Pexp_apply
-        {funct = e; args = [(Nolabel, {pexp_desc = Pexp_array sub_lists})]}
-      when ParsetreeViewer.is_spread_belt_list_concat e ->
-      print_belt_list_concat_apply ~state sub_lists cmt_tbl
-    | Pexp_apply {funct = call_expr; args} ->
-      if ParsetreeViewer.is_unary_expression e then
+    | Pexp_object_literal fields ->
+      (* If the object is written over multiple lines, break automatically
+       * `let x = {"a": 1, "b": 3}` -> same line, break when line-width exceeded
+       * `let x = {
+       *   "a": 1,
+       *   "b": 2,
+       *  }` -> object is written on multiple lines, break the group *)
+      let loc = e.pexp_loc in
+      let force_break = loc.loc_start.pos_lnum < loc.loc_end.pos_lnum in
+      Doc.breakable_group ~force_break
+        (Doc.concat
+           [
+             Doc.lbrace;
+             Doc.indent
+               (Doc.concat
+                  [
+                    Doc.soft_line;
+                    Doc.join
+                      ~sep:(Doc.concat [Doc.text ","; Doc.line])
+                      (Ext_list.map fields
+                         (fun ((s : string Asttypes.loc), e) ->
+                           print_bs_object_row ~state
+                             (Location.mkloc (Longident.Lident s.txt) s.loc, e)
+                             cmt_tbl));
+                  ]);
+             Doc.trailing_comma;
+             Doc.soft_line;
+             Doc.rbrace;
+           ])
+    | Pexp_extension extension ->
+      print_extension ~state ~at_module_lvl:false extension cmt_tbl
+    | Pexp_raw {kind; name_loc; source} ->
+      print_extension ~state ~at_module_lvl:false
+        (Ast_raw.to_extension
+           ~name:(Ast_raw.extension_name kind)
+           ~name_loc source)
+        cmt_tbl
+    | Pexp_todo {name_loc; message} ->
+      print_extension ~state ~at_module_lvl:false
+        (Ast_todo.to_extension ~name_loc message)
+        cmt_tbl
+    | Pexp_regexp {pattern; flags} -> Doc.text ("/" ^ pattern ^ "/" ^ flags)
+    | Pexp_template {source_segments; values} ->
+      print_template_literal ~state ~source_segments ~values cmt_tbl
+    | Pexp_tagged_template {tag; raw_sources; values} ->
+      print_tagged_template_literal ~state ~tag ~raw_sources ~values cmt_tbl
+    | Pexp_spread (kind, elements) ->
+      print_spread_expr ~state kind elements cmt_tbl
+    | Pexp_apply _ ->
+      if Parsetree_viewer.is_unary_expression e then
         print_unary_expression ~state e cmt_tbl
-      else if ParsetreeViewer.is_template_literal e then
-        print_template_literal ~state e cmt_tbl
-      else if ParsetreeViewer.is_tagged_template_literal e then
-        print_tagged_template_literal ~state call_expr args cmt_tbl
-      else if ParsetreeViewer.is_binary_expression e then
-        print_binary_expression ~state e cmt_tbl
+      else if Parsetree_viewer.is_binary_expression e then
+        print_binary_expression ~state ~force_pipe_breaks e cmt_tbl
       else print_pexp_apply ~state e cmt_tbl
+    | Pexp_dict entries when Parsetree_viewer.dict_has_spread entries ->
+      print_spread_dict_expr ~state
+        (Parsetree_viewer.dict_expr_parts ~loc:e.pexp_loc entries)
+        e cmt_tbl
+    | Pexp_dict entries ->
+      Doc.concat
+        [
+          Doc.text "dict{";
+          print_comments_inside cmt_tbl e.pexp_loc;
+          print_literal_dict_expr ~state
+            (Parsetree_viewer.dict_expr_rows ~loc:e.pexp_loc entries)
+            cmt_tbl;
+          Doc.rbrace;
+        ]
     | Pexp_field (expr, longident_loc) ->
       let lhs =
         let doc = print_expression_with_comments ~state expr cmt_tbl in
@@ -3327,16 +3679,16 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
     | Pexp_setfield (expr1, longident_loc, expr2) ->
       print_set_field_expr ~state e.pexp_attributes expr1 longident_loc expr2
         e.pexp_loc cmt_tbl
-    | Pexp_ifthenelse (_ifExpr, _thenExpr, _elseExpr)
-      when ParsetreeViewer.is_ternary_expr e ->
-      let parts, alternate = ParsetreeViewer.collect_ternary_parts e in
+    | Pexp_ternary (_condition, _consequent, _alternate) ->
+      let parts, alternate = Parsetree_viewer.collect_ternary_parts e in
       let ternary_doc =
         match parts with
         | (condition1, consequent1) :: rest ->
           Doc.group
             (Doc.concat
                [
-                 print_ternary_operand ~state condition1 cmt_tbl;
+                 print_ternary_operand ~is_condition:true ~state condition1
+                   cmt_tbl;
                  Doc.indent
                    (Doc.concat
                       [
@@ -3354,8 +3706,8 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                                  [
                                    Doc.line;
                                    Doc.text ": ";
-                                   print_ternary_operand ~state condition
-                                     cmt_tbl;
+                                   print_ternary_operand ~is_condition:true
+                                     ~state condition cmt_tbl;
                                    Doc.line;
                                    Doc.text "? ";
                                    print_ternary_operand ~state consequent
@@ -3370,25 +3722,23 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                ])
         | _ -> Doc.nil
       in
-      let attrs = ParsetreeViewer.filter_ternary_attributes e.pexp_attributes in
-      let needs_parens =
-        match ParsetreeViewer.filter_parsing_attrs attrs with
-        | [] -> false
-        | _ -> true
-      in
+      let attrs = e.pexp_attributes in
+      let needs_parens = attrs <> [] in
       Doc.concat
         [
           print_attributes ~state attrs cmt_tbl;
           (if needs_parens then add_parens ternary_doc else ternary_doc);
         ]
     | Pexp_ifthenelse (_ifExpr, _thenExpr, _elseExpr) ->
-      let ifs, else_expr = ParsetreeViewer.collect_if_expressions e in
+      let ifs, else_expr = Parsetree_viewer.collect_if_expressions e in
       print_if_chain ~state e.pexp_attributes ifs else_expr cmt_tbl
+    | Pexp_break -> Doc.text "break"
+    | Pexp_continue -> Doc.text "continue"
     | Pexp_while (expr1, expr2) ->
       let condition =
         let doc = print_expression_with_comments ~state expr1 cmt_tbl in
         match Parens.expr expr1 with
-        | Parens.Parenthesized -> add_parens doc
+        | Parens.Parenthesized -> add_operand_parens doc
         | Braced braces -> print_braces doc expr1 braces
         | Nothing -> doc
       in
@@ -3396,8 +3746,11 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
         (Doc.concat
            [
              Doc.text "while ";
-             (if ParsetreeViewer.is_block_expr expr1 then condition
-              else Doc.group (Doc.if_breaks (add_parens condition) condition));
+             print_operand_before_brace
+               (match Parens.expr expr1 with
+               | Parens.Parenthesized -> condition
+               | _ when Parsetree_viewer.is_block_expr expr1 -> condition
+               | _ -> Doc.group (Doc.if_breaks (add_parens condition) condition));
              Doc.space;
              print_expression_block ~state ~braces:true expr2 cmt_tbl;
            ])
@@ -3408,22 +3761,53 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
              Doc.text "for ";
              print_pattern ~state pattern cmt_tbl;
              Doc.text " in ";
-             (let doc =
-                print_expression_with_comments ~state from_expr cmt_tbl
-              in
-              match Parens.expr from_expr with
-              | Parens.Parenthesized -> add_parens doc
-              | Braced braces -> print_braces doc from_expr braces
-              | Nothing -> doc);
+             print_block_operand ~state from_expr cmt_tbl;
              print_direction_flag direction_flag;
-             (let doc = print_expression_with_comments ~state to_expr cmt_tbl in
-              match Parens.expr to_expr with
-              | Parens.Parenthesized -> add_parens doc
-              | Braced braces -> print_braces doc to_expr braces
-              | Nothing -> doc);
+             print_block_operand ~state to_expr cmt_tbl;
              Doc.space;
              print_expression_block ~state ~braces:true body cmt_tbl;
            ])
+    | Pexp_for_of (pattern, array_expr, body) ->
+      Doc.breakable_group ~force_break:true
+        (Doc.concat
+           [
+             Doc.text "for ";
+             print_pattern ~state pattern cmt_tbl;
+             Doc.text " of ";
+             print_block_operand ~state array_expr cmt_tbl;
+             Doc.space;
+             print_expression_block ~state ~braces:true body cmt_tbl;
+           ])
+    | Pexp_for_await_of (pattern, iterable_expr, body) ->
+      Doc.breakable_group ~force_break:true
+        (Doc.concat
+           [
+             Doc.text "for await ";
+             print_pattern ~state pattern cmt_tbl;
+             Doc.text " of ";
+             print_block_operand ~state iterable_expr cmt_tbl;
+             Doc.space;
+             print_expression_block ~state ~braces:true body cmt_tbl;
+           ])
+    | Pexp_constraint
+        ( {pexp_desc = Pexp_pack mod_expr},
+          {ptyp_desc = Ptyp_package package_type; ptyp_loc} )
+      when Parens.mod_pack_constraint mod_expr ->
+      (* [module((M: S1): S2)] and [module(await (await M): S)] would parse as
+         functors, so this keeps the general form
+         [(module((M: S1)): module(S2))] *)
+      Doc.concat
+        [
+          Doc.lparen;
+          Doc.text "module(";
+          print_mod_expr_constraint_parens ~state mod_expr cmt_tbl;
+          Doc.text "): ";
+          print_comments
+            (print_package_type ~state ~print_module_keyword_and_parens:true
+               package_type cmt_tbl)
+            cmt_tbl ptyp_loc;
+          Doc.rparen;
+        ]
     | Pexp_constraint
         ( {pexp_desc = Pexp_pack mod_expr},
           {ptyp_desc = Ptyp_package package_type; ptyp_loc} ) ->
@@ -3435,7 +3819,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
                (Doc.concat
                   [
                     Doc.soft_line;
-                    print_mod_expr ~state mod_expr cmt_tbl;
+                    print_mod_expr_constraint_parens ~state mod_expr cmt_tbl;
                     Doc.text ": ";
                     print_comments
                       (print_package_type ~state
@@ -3471,38 +3855,36 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
              Doc.text "module(";
              Doc.indent
                (Doc.concat
-                  [Doc.soft_line; print_mod_expr ~state mod_expr cmt_tbl]);
+                  [
+                    Doc.soft_line;
+                    print_mod_expr_constraint_parens ~state mod_expr cmt_tbl;
+                  ]);
              Doc.soft_line;
              Doc.rparen;
            ])
     | Pexp_sequence _ -> print_expression_block ~state ~braces:true e cmt_tbl
     | Pexp_let _ -> print_expression_block ~state ~braces:true e cmt_tbl
-    | Pexp_try (expr, cases) ->
-      let expr_doc =
-        let doc = print_expression_with_comments ~state expr cmt_tbl in
-        match Parens.expr expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr braces
-        | Nothing -> doc
+    | Pexp_try (expr, cases, finally) ->
+      let expr_doc = print_block_operand ~state expr cmt_tbl in
+      let catch_doc =
+        match cases with
+        | [] -> Doc.nil
+        | _ :: _ ->
+          Doc.concat [Doc.text " catch "; print_cases ~state cases cmt_tbl]
       in
-      Doc.concat
-        [
-          Doc.text "try ";
-          expr_doc;
-          Doc.text " catch ";
-          print_cases ~state cases cmt_tbl;
-        ]
-    | Pexp_match (_, [_; _]) when ParsetreeViewer.is_if_let_expr e ->
-      let ifs, else_expr = ParsetreeViewer.collect_if_expressions e in
-      print_if_chain ~state e.pexp_attributes ifs else_expr cmt_tbl
+      let finally_doc =
+        match finally with
+        | None -> Doc.nil
+        | Some finally ->
+          Doc.concat
+            [
+              Doc.text " finally ";
+              print_expression_block ~state ~braces:true finally cmt_tbl;
+            ]
+      in
+      Doc.concat [Doc.text "try "; expr_doc; catch_doc; finally_doc]
     | Pexp_match (expr, cases) ->
-      let expr_doc =
-        let doc = print_expression_with_comments ~state expr cmt_tbl in
-        match Parens.expr expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr braces
-        | Nothing -> doc
-      in
+      let expr_doc = print_block_operand ~state expr cmt_tbl in
       Doc.concat
         [
           Doc.text "switch ";
@@ -3510,25 +3892,18 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
           Doc.space;
           print_cases ~state cases cmt_tbl;
         ]
-    | Pexp_coerce (expr, (), typ) ->
-      let doc_expr = print_expression_with_comments ~state expr cmt_tbl in
+    | Pexp_coerce (expr, typ) ->
+      let doc_expr =
+        print_expression_with_comments_and_parens ~state expr cmt_tbl
+      in
       let doc_typ = print_typ_expr ~state typ cmt_tbl in
-      Doc.concat [Doc.lparen; doc_expr; Doc.text " :> "; doc_typ; Doc.rparen]
-    | Pexp_send (parent_expr, label) ->
-      let parent_doc =
-        let doc = print_expression_with_comments ~state parent_expr cmt_tbl in
-        match Parens.unary_expr_operand parent_expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc parent_expr braces
-        | Nothing -> doc
-      in
-      let member =
-        let member_doc =
-          print_comments (Doc.text label.txt) cmt_tbl label.loc
-        in
-        Doc.concat [Doc.text "\""; member_doc; Doc.text "\""]
-      in
-      Doc.group (Doc.concat [parent_doc; Doc.lbracket; member; Doc.rbracket])
+      let doc = Doc.concat [doc_expr; Doc.text " :> "; doc_typ] in
+      (* Keep attributes on the coercion rather than its operand. *)
+      if e.pexp_attributes <> [] then add_parens doc else doc
+    | Pexp_object_get (parent_expr, label) ->
+      print_object_get_doc ~state parent_expr label cmt_tbl
+    | Pexp_object_set (obj, member, rhs) ->
+      print_object_set_expr ~state obj member rhs cmt_tbl
     | Pexp_await e ->
       let printed_expression =
         print_expression_with_comments ~state e cmt_tbl
@@ -3536,15 +3911,7 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
       let rhs =
         match
           Parens.assert_or_await_expr_rhs ~in_await:true
-            {
-              e with
-              pexp_attributes =
-                List.filter
-                  (function
-                    | {Location.txt = "res.braces" | "ns.braces"}, _ -> false
-                    | _ -> true)
-                  e.pexp_attributes;
-            }
+            (Parsetree_viewer.unwrap_braces e)
         with
         | Parens.Parenthesized -> add_parens printed_expression
         | Braced braces -> print_braces printed_expression e braces
@@ -3554,10 +3921,10 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
   in
   let should_print_its_own_attributes =
     match e.pexp_desc with
-    | Pexp_apply _ | Pexp_fun _ | Pexp_newtype _ | Pexp_setfield _
-    | Pexp_ifthenelse _ ->
+    | Pexp_fun _ when Parsetree_viewer.is_underscore_apply_sugar e -> false
+    | Pexp_apply _ | Pexp_fun _ | Pexp_setfield _ | Pexp_ifthenelse _
+    | Pexp_ternary _ ->
       true
-    | Pexp_match _ when ParsetreeViewer.is_if_let_expr e -> true
     | Pexp_jsx_element _ -> true
     | _ -> false
   in
@@ -3569,10 +3936,19 @@ and print_expression ~state (e : Parsetree.expression) cmt_tbl =
   | _ -> printed_expression
 
 and print_pexp_fun ~state ~in_callback e cmt_tbl =
-  let async, parameters, return_expr = ParsetreeViewer.fun_expr e in
+  let async, parameters, return_expr = Parsetree_viewer.fun_expr e in
   let attrs_on_arrow = e.pexp_attributes in
   let return_expr, typ_constraint =
     match return_expr.pexp_desc with
+    | Pexp_braces
+        {
+          expr = {pexp_desc = Pexp_constraint (expr, typ)} as constrained;
+          braces_loc;
+        } ->
+      ( Ast_helper.Exp.braces ~braces_loc
+          ~attrs:(constrained.pexp_attributes @ return_expr.pexp_attributes)
+          expr,
+        Some typ )
     | Pexp_constraint (expr, typ) ->
       ( {
           expr with
@@ -3593,17 +3969,18 @@ and print_pexp_fun ~state ~in_callback e cmt_tbl =
   let return_should_indent =
     match return_expr.pexp_desc with
     | Pexp_sequence _ | Pexp_let _ | Pexp_letmodule _ | Pexp_letexception _
-    | Pexp_open _ ->
+    | Pexp_open _
+    | Pexp_jsx_element (Jsx_fragment _) ->
       false
     | _ -> true
   in
   let return_expr_doc =
-    let opt_braces, _ = ParsetreeViewer.process_braces_attr return_expr in
+    let opt_braces, _ = Parsetree_viewer.process_braces return_expr in
     let should_inline =
       match (return_expr.pexp_desc, opt_braces) with
       | _, Some _ -> true
       | ( ( Pexp_array _ | Pexp_tuple _
-          | Pexp_construct (_, Some _)
+          | Pexp_construct (_, {txt = _ :: _})
           | Pexp_record _ ),
           _ ) ->
         true
@@ -3631,21 +4008,31 @@ and print_pexp_fun ~state ~in_callback e cmt_tbl =
   in
   let typ_constraint_doc =
     match typ_constraint with
-    | Some typ -> Doc.concat [Doc.text ": "; print_typ_expr ~state typ cmt_tbl]
+    | Some typ ->
+      let typ_doc =
+        let doc = print_typ_expr ~state typ cmt_tbl in
+        if Parens.arrow_return_typ_expr typ then add_parens doc else doc
+      in
+      Doc.concat [Doc.text ": "; typ_doc]
     | _ -> Doc.nil
   in
-  Doc.concat
-    [
-      print_attributes ~state attrs_on_arrow cmt_tbl;
-      parameters_doc;
-      typ_constraint_doc;
-      Doc.text " =>";
-      return_expr_doc;
-    ]
+  let doc =
+    Doc.concat
+      [
+        print_attributes ~state ~inline:true attrs_on_arrow cmt_tbl;
+        parameters_doc;
+        typ_constraint_doc;
+        Doc.text " =>";
+        return_expr_doc;
+      ]
+  in
+  match in_callback with
+  | NoCallback -> Doc.group doc
+  | FitsOnOneLine | ArgumentsFitOnOneLine -> doc
 
-and print_ternary_operand ~state expr cmt_tbl =
+and print_ternary_operand ?(is_condition = false) ~state expr cmt_tbl =
   let doc = print_expression_with_comments ~state expr cmt_tbl in
-  match Parens.ternary_operand expr with
+  match Parens.ternary_operand ~is_condition expr with
   | Parens.Parenthesized -> add_parens doc
   | Braced braces -> print_braces doc expr braces
   | Nothing -> doc
@@ -3653,7 +4040,7 @@ and print_ternary_operand ~state expr cmt_tbl =
 and print_set_field_expr ~state attrs lhs longident_loc rhs loc cmt_tbl =
   let rhs_doc =
     let doc = print_expression_with_comments ~state rhs cmt_tbl in
-    match Parens.set_field_expr_rhs rhs with
+    match Parens.expr rhs with
     | Parens.Parenthesized -> add_parens doc
     | Braced braces -> print_braces doc rhs braces
     | Nothing -> doc
@@ -3665,7 +4052,6 @@ and print_set_field_expr ~state attrs lhs longident_loc rhs loc cmt_tbl =
     | Braced braces -> print_braces doc lhs braces
     | Nothing -> doc
   in
-  let should_indent = ParsetreeViewer.is_binary_expression rhs in
   let doc =
     Doc.group
       (Doc.concat
@@ -3673,10 +4059,7 @@ and print_set_field_expr ~state attrs lhs longident_loc rhs loc cmt_tbl =
            lhs_doc;
            Doc.dot;
            print_lident_path longident_loc cmt_tbl;
-           Doc.text " =";
-           (if should_indent then
-              Doc.group (Doc.indent (Doc.concat [Doc.line; rhs_doc]))
-            else Doc.concat [Doc.space; rhs_doc]);
+           print_assignment_rhs ~operator:" =" rhs rhs_doc;
          ])
   in
   let doc =
@@ -3687,62 +4070,30 @@ and print_set_field_expr ~state attrs lhs longident_loc rhs loc cmt_tbl =
   in
   print_comments doc cmt_tbl loc
 
-and print_template_literal ~state expr cmt_tbl =
-  let tag = ref "js" in
-  let rec walk_expr expr =
-    let open Parsetree in
-    match expr.pexp_desc with
-    | Pexp_apply
-        {
-          funct = {pexp_desc = Pexp_ident {txt = Longident.Lident "++"}};
-          args = [(Nolabel, arg1); (Nolabel, arg2)];
-        } ->
-      let lhs = walk_expr arg1 in
-      let rhs = walk_expr arg2 in
-      Doc.concat [lhs; rhs]
-    | Pexp_constant (Pconst_string (txt, Some prefix)) ->
-      tag := prefix;
-      print_string_contents txt
-    | _ ->
-      let doc = print_expression_with_comments ~state expr cmt_tbl in
-      let doc =
-        match Parens.expr expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr braces
-        | Nothing -> doc
-      in
-      Doc.group (Doc.concat [Doc.text "${"; Doc.indent doc; Doc.rbrace])
-  in
-  let content = walk_expr expr in
-  Doc.concat
-    [
-      (if !tag = "js" then Doc.nil else Doc.text !tag);
-      Doc.text "`";
-      content;
-      Doc.text "`";
-    ]
-
-and print_tagged_template_literal ~state call_expr args cmt_tbl =
-  let strings_list, values_list =
-    match args with
-    | [
-     (_, {Parsetree.pexp_desc = Pexp_array strings});
-     (_, {Parsetree.pexp_desc = Pexp_array values});
-    ] ->
-      (strings, values)
-    | _ -> assert false
-  in
-
+and print_template_literal ~state ~source_segments ~values cmt_tbl =
   let strings =
-    List.map
-      (fun x ->
-        match x with
-        | {Parsetree.pexp_desc = Pexp_constant (Pconst_string (txt, _))} ->
-          print_string_contents txt
-        | _ -> assert false)
-      strings_list
+    List.map (fun {Asttypes.txt} -> print_string_contents txt) source_segments
   in
+  let values =
+    List.map
+      (fun expr ->
+        let doc = print_expression_with_comments ~state expr cmt_tbl in
+        let doc =
+          match Parens.expr expr with
+          | Parens.Parenthesized -> add_parens doc
+          | Braced braces -> print_braces doc expr braces
+          | Nothing -> doc
+        in
+        Doc.group (Doc.concat [Doc.text "${"; Doc.indent doc; Doc.rbrace]))
+      values
+  in
+  let content = interleave_template_parts strings values in
+  Doc.concat [Doc.text "`"; content; Doc.text "`"]
 
+and print_tagged_template_literal ~state ~tag ~raw_sources ~values cmt_tbl =
+  let strings =
+    List.map (fun {Asttypes.txt} -> print_string_contents txt) raw_sources
+  in
   let values =
     List.map
       (fun x ->
@@ -3752,22 +4103,13 @@ and print_tagged_template_literal ~state call_expr args cmt_tbl =
             print_expression_with_comments ~state x cmt_tbl;
             Doc.text "}";
           ])
-      values_list
+      values
   in
 
-  let process strings values =
-    let rec aux acc = function
-      | [], [] -> acc
-      | a_head :: a_rest, b -> aux (Doc.concat [acc; a_head]) (b, a_rest)
-      | _ -> assert false
-    in
-    aux Doc.nil (strings, values)
-  in
+  let content = interleave_template_parts strings values in
 
-  let content : Doc.t = process strings values in
-
-  let tag = print_expression_with_comments ~state call_expr cmt_tbl in
-  Doc.concat [tag; Doc.text "`"; content; Doc.text "`"]
+  let tag_doc = print_expression_with_comments ~state tag cmt_tbl in
+  Doc.concat [tag_doc; Doc.text "`"; content; Doc.text "`"]
 
 and print_unary_expression ~state expr cmt_tbl =
   let print_unary_operator op =
@@ -3798,7 +4140,8 @@ and print_unary_expression ~state expr cmt_tbl =
     print_comments doc cmt_tbl expr.pexp_loc
   | _ -> assert false
 
-and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
+and print_binary_expression ~state ~force_pipe_breaks
+    (expr : Parsetree.expression) cmt_tbl =
   let print_binary_operator ~inline_rhs operator =
     let spacing_before_operator =
       if operator = "->" then Doc.soft_line else Doc.space
@@ -3813,7 +4156,7 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
   in
   let print_operand ~is_lhs ~is_multiline expr parent_operator =
     let rec flatten ~is_lhs ~is_multiline expr parent_operator =
-      if ParsetreeViewer.is_binary_expression expr then
+      if Parsetree_viewer.is_binary_expression expr then
         match expr with
         | {
          pexp_desc =
@@ -3824,20 +4167,17 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
              };
         } ->
           if
-            ParsetreeViewer.flattenable_operators parent_operator operator
-            && not (ParsetreeViewer.has_attributes expr.pexp_attributes)
+            Parsetree_viewer.flattenable_operators parent_operator operator
+            && expr.pexp_attributes = []
           then
             let left_printed =
               flatten ~is_lhs:true ~is_multiline left operator
             in
             let right_printed =
-              let right_printeable_attrs, right_internal_attrs =
-                ParsetreeViewer.partition_printable_attributes
-                  right.pexp_attributes
-              in
+              let right_attrs = right.pexp_attributes in
               let doc =
                 print_expression_with_comments ~state
-                  {right with pexp_attributes = right_internal_attrs}
+                  {right with pexp_attributes = []}
                   cmt_tbl
               in
               let doc =
@@ -3846,15 +4186,14 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
                 else doc
               in
               let doc =
-                Doc.concat
-                  [print_attributes ~state right_printeable_attrs cmt_tbl; doc]
+                Doc.concat [print_attributes ~state right_attrs cmt_tbl; doc]
               in
-              match right_printeable_attrs with
+              match right_attrs with
               | [] -> doc
               | _ -> add_parens doc
             in
             let doc =
-              if ParsetreeViewer.expr_is_await expr then
+              if Parsetree_viewer.expr_is_await expr then
                 let parens =
                   Res_parens.binary_operator_inside_await_needs_parens operator
                 in
@@ -3871,7 +4210,7 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
                   ]
               else
                 match operator with
-                | "->" when is_multiline ->
+                | "->" when is_multiline || force_pipe_breaks ->
                   (* If the pipe-chain is written over multiple lines, break automatically
                    * `let x = a->b->c -> same line, break when line-width exceeded
                    * `let x = a->
@@ -3899,62 +4238,33 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
             in
             print_comments doc cmt_tbl expr.pexp_loc
           else
-            let printeable_attrs, internal_attrs =
-              ParsetreeViewer.partition_printable_attributes
-                expr.pexp_attributes
-            in
+            let attrs = expr.pexp_attributes in
             let doc =
               print_expression_with_comments ~state
-                {expr with pexp_attributes = internal_attrs}
+                {expr with pexp_attributes = []}
                 cmt_tbl
             in
             let doc =
               if
                 Parens.sub_binary_expr_operand parent_operator operator
-                || printeable_attrs <> []
-                   && (ParsetreeViewer.is_binary_expression expr
-                      || ParsetreeViewer.is_ternary_expr expr)
+                || attrs <> []
+                   && (Parsetree_viewer.is_binary_expression expr
+                      || Parsetree_viewer.is_ternary_expr expr)
               then Doc.concat [Doc.lparen; doc; Doc.rparen]
               else doc
             in
-            Doc.concat [print_attributes ~state printeable_attrs cmt_tbl; doc]
+            Doc.concat [print_attributes ~state attrs cmt_tbl; doc]
         | _ -> assert false
       else
         match expr.pexp_desc with
-        | Pexp_apply
-            {
-              funct = {pexp_desc = Pexp_ident {txt = Longident.Lident "++"; loc}};
-              args = [(Nolabel, _); (Nolabel, _)];
-            }
-          when loc.loc_ghost ->
-          let doc = print_template_literal ~state expr cmt_tbl in
-          print_comments doc cmt_tbl expr.Parsetree.pexp_loc
         | Pexp_setfield (lhs, field, rhs) ->
           let doc =
             print_set_field_expr ~state expr.pexp_attributes lhs field rhs
               expr.pexp_loc cmt_tbl
           in
           if is_lhs then add_parens doc else doc
-        | Pexp_apply
-            {
-              funct = {pexp_desc = Pexp_ident {txt = Longident.Lident "#="}};
-              args = [(Nolabel, lhs); (Nolabel, rhs)];
-            } ->
-          let rhs_doc = print_expression_with_comments ~state rhs cmt_tbl in
-          let lhs_doc = print_expression_with_comments ~state lhs cmt_tbl in
-          (* TODO: unify indentation of "=" *)
-          let should_indent = ParsetreeViewer.is_binary_expression rhs in
-          let doc =
-            Doc.group
-              (Doc.concat
-                 [
-                   lhs_doc;
-                   Doc.text " =";
-                   (if should_indent then
-                      Doc.group (Doc.indent (Doc.concat [Doc.line; rhs_doc]))
-                    else Doc.concat [Doc.space; rhs_doc]);
-                 ])
-          in
+        | Pexp_object_set (obj, member, rhs) ->
+          let doc = print_object_set_expr ~state obj member rhs cmt_tbl in
           let doc =
             match expr.pexp_attributes with
             | [] -> doc
@@ -3965,12 +4275,27 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
           if is_lhs then add_parens doc else doc
         | _ -> (
           let doc = print_expression_with_comments ~state expr cmt_tbl in
-          match Parens.binary_expr_operand ~is_lhs expr with
+          let parens =
+            match expr.pexp_desc with
+            | Pexp_fun _ when parent_operator = ":=" && not is_lhs ->
+              Parens.expr expr
+            | _ -> Parens.binary_expr_operand ~is_lhs expr
+          in
+          match parens with
           | Parens.Parenthesized -> add_parens doc
           | Braced braces -> print_braces doc expr braces
           | Nothing -> doc)
     in
-    flatten ~is_lhs ~is_multiline expr parent_operator
+    if
+      parent_operator = ":=" && (not is_lhs)
+      && Parsetree_viewer.is_braced_expr expr
+    then
+      let doc = print_expression_with_comments ~state expr cmt_tbl in
+      match Parens.expr expr with
+      | Braced braces -> print_braces doc expr braces
+      | Parenthesized -> add_parens doc
+      | Nothing -> doc
+    else flatten ~is_lhs ~is_multiline expr parent_operator
   in
   match expr.pexp_desc with
   | Pexp_apply
@@ -3979,12 +4304,17 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
         args = [(Nolabel, lhs); (Nolabel, rhs)];
       }
     when not
-           (ParsetreeViewer.is_binary_expression lhs
-           || ParsetreeViewer.is_binary_expression rhs
+           (Parsetree_viewer.is_binary_expression lhs
+           || Parsetree_viewer.is_binary_expression rhs
            || print_attributes ~state expr.pexp_attributes cmt_tbl <> Doc.nil)
     ->
     let lhs_has_comment_below = has_comment_below cmt_tbl lhs.pexp_loc in
     let lhs_doc = print_operand ~is_lhs:true ~is_multiline:false lhs op in
+    (* For pipe RHS, use pipe-specific rewrite to omit redundant first underscore *)
+    let rhs =
+      if op = "->" then Parsetree_viewer.rewrite_underscore_apply_in_pipe rhs
+      else rhs
+    in
     let rhs_doc = print_operand ~is_lhs:false ~is_multiline:false rhs op in
     Doc.group
       (Doc.concat
@@ -4007,30 +4337,33 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
     in
 
     let right =
-      let operator_with_rhs =
-        let rhs_doc =
-          print_operand
-            ~is_lhs:(ParsetreeViewer.is_rhs_binary_operator operator)
-            ~is_multiline rhs operator
-        in
-        Doc.concat
-          [
-            print_binary_operator
-              ~inline_rhs:(ParsetreeViewer.should_inline_rhs_binary_expr rhs)
-              operator;
-            rhs_doc;
-          ]
+      let rhs_doc =
+        print_operand
+          ~is_lhs:(Parsetree_viewer.is_rhs_binary_operator operator)
+          ~is_multiline rhs operator
       in
-      if ParsetreeViewer.should_indent_binary_expr expr then
-        Doc.group (Doc.indent operator_with_rhs)
-      else operator_with_rhs
+      if operator = ":=" then print_assignment_rhs ~operator:" :=" rhs rhs_doc
+      else
+        let operator_with_rhs =
+          Doc.concat
+            [
+              print_binary_operator
+                ~inline_rhs:(Parsetree_viewer.should_inline_rhs_binary_expr rhs)
+                operator;
+              rhs_doc;
+            ]
+        in
+        if Parsetree_viewer.should_indent_binary_expr expr then
+          Doc.group (Doc.indent operator_with_rhs)
+        else operator_with_rhs
     in
     let doc =
-      Doc.group
+      Doc.breakable_group
+        ~force_break:(force_pipe_breaks && operator = "->")
         (Doc.concat
            [
              print_operand
-               ~is_lhs:(not @@ ParsetreeViewer.is_rhs_binary_operator operator)
+               ~is_lhs:(not @@ Parsetree_viewer.is_rhs_binary_operator operator)
                ~is_multiline lhs operator;
              right;
            ])
@@ -4039,145 +4372,45 @@ and print_binary_expression ~state (expr : Parsetree.expression) cmt_tbl =
       (Doc.concat
          [
            print_attributes ~state expr.pexp_attributes cmt_tbl;
-           (match
-              Parens.binary_expr
-                {
-                  expr with
-                  pexp_attributes =
-                    ParsetreeViewer.filter_printable_attributes
-                      expr.pexp_attributes;
-                }
-            with
+           (match Parens.binary_expr expr with
            | Braced braces_loc -> print_braces doc expr braces_loc
            | Parenthesized -> add_parens doc
            | Nothing -> doc);
          ])
   | _ -> Doc.nil
 
-and print_belt_array_concat_apply ~state sub_lists cmt_tbl =
-  let make_spread_doc comma_before_spread = function
-    | Some expr ->
-      (* Extract leading comments before dotdotdot *)
-      let leading_comments_doc =
-        print_leading_comments Doc.nil cmt_tbl.CommentTable.leading
-          expr.Parsetree.pexp_loc
-      in
-      (* Print expression without leading comments (they're already extracted) *)
-      let expr_doc =
-        let doc = print_expression ~state expr cmt_tbl in
-        match Parens.expr expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr braces
-        | Nothing -> doc
-      in
-      (* Print trailing comments with the expression *)
-      let expr_with_trailing_comments =
-        print_trailing_comments expr_doc cmt_tbl.CommentTable.trailing
-          expr.Parsetree.pexp_loc
-      in
-      Doc.concat
-        [
-          comma_before_spread;
-          leading_comments_doc;
-          Doc.dotdotdot;
-          expr_with_trailing_comments;
-        ]
-    | None -> Doc.nil
+and print_spread_expr ~state kind elements cmt_tbl =
+  let expr_doc expr =
+    let doc = print_expression ~state expr cmt_tbl in
+    match Parens.expr_allowing_coercion expr with
+    | Parens.Parenthesized -> add_parens doc
+    | Braced braces -> print_braces doc expr braces
+    | Nothing -> doc
   in
-  let make_sub_list_doc (expressions, spread) =
-    let comma_before_spread =
-      match expressions with
-      | [] -> Doc.nil
-      | _ -> Doc.concat [Doc.text ","; Doc.line]
-    in
-    let spread_doc = make_spread_doc comma_before_spread spread in
-    let expressions_doc =
-      Doc.join
-        ~sep:(Doc.concat [Doc.text ","; Doc.line])
-        (List.map
-           (fun expr ->
-             let doc = print_expression_with_comments ~state expr cmt_tbl in
-             match Parens.expr expr with
-             | Parens.Parenthesized -> add_parens doc
-             | Braced braces -> print_braces doc expr braces
-             | Nothing -> doc)
-           expressions)
-    in
-    Doc.concat [expressions_doc; spread_doc]
+  let element_doc = function
+    | Parsetree.Pspread_item expr ->
+      print_comments (expr_doc expr) cmt_tbl expr.pexp_loc
+    | Pspread expr -> print_spread_with_comments ~state expr cmt_tbl
   in
   Doc.group
     (Doc.concat
        [
-         Doc.lbracket;
+         (match kind with
+         | Spread_array -> Doc.lbracket
+         | Spread_list -> Doc.text "list{");
          Doc.indent
            (Doc.concat
               [
                 Doc.soft_line;
                 Doc.join
                   ~sep:(Doc.concat [Doc.text ","; Doc.line])
-                  (List.map make_sub_list_doc
-                     (List.map ParsetreeViewer.collect_array_expressions
-                        sub_lists));
+                  (List.map element_doc elements);
               ]);
          Doc.trailing_comma;
          Doc.soft_line;
-         Doc.rbracket;
-       ])
-
-and print_belt_list_concat_apply ~state sub_lists cmt_tbl =
-  let make_spread_doc comma_before_spread = function
-    | Some expr ->
-      Doc.concat
-        [
-          comma_before_spread;
-          Doc.dotdotdot;
-          (let doc = print_expression_with_comments ~state expr cmt_tbl in
-           match Parens.expr expr with
-           | Parens.Parenthesized -> add_parens doc
-           | Braced braces -> print_braces doc expr braces
-           | Nothing -> doc);
-        ]
-    | None -> Doc.nil
-  in
-  let make_sub_list_doc (expressions, spread) =
-    let comma_before_spread =
-      match expressions with
-      | [] -> Doc.nil
-      | _ -> Doc.concat [Doc.text ","; Doc.line]
-    in
-    let spread_doc = make_spread_doc comma_before_spread spread in
-    Doc.concat
-      [
-        Doc.join
-          ~sep:(Doc.concat [Doc.text ","; Doc.line])
-          (List.map
-             (fun expr ->
-               let doc = print_expression_with_comments ~state expr cmt_tbl in
-               match Parens.expr expr with
-               | Parens.Parenthesized -> add_parens doc
-               | Braced braces -> print_braces doc expr braces
-               | Nothing -> doc)
-             expressions);
-        spread_doc;
-      ]
-  in
-  Doc.group
-    (Doc.concat
-       [
-         Doc.text "list{";
-         Doc.indent
-           (Doc.concat
-              [
-                Doc.soft_line;
-                Doc.join
-                  ~sep:(Doc.concat [Doc.text ","; Doc.line])
-                  (List.map make_sub_list_doc
-                     (List.map ParsetreeViewer.collect_list_expressions
-                        sub_lists));
-              ]);
-         Doc.trailing_comma;
-         Doc.soft_line;
-         Doc.rbrace;
+         (match kind with
+         | Spread_array -> Doc.rbracket
+         | Spread_list -> Doc.rbrace);
        ])
 
 (* callExpr(arg1, arg2) *)
@@ -4217,76 +4450,26 @@ and print_pexp_apply ~state expr cmt_tbl =
          ])
   | Pexp_apply
       {
-        funct = {pexp_desc = Pexp_ident {txt = Longident.Lident "#="}};
-        args = [(Nolabel, lhs); (Nolabel, rhs)];
-      } -> (
-    let rhs_doc =
-      let doc = print_expression_with_comments ~state rhs cmt_tbl in
-      match Parens.expr rhs with
-      | Parens.Parenthesized -> add_parens doc
-      | Braced braces -> print_braces doc rhs braces
-      | Nothing -> doc
-    in
-    (* TODO: unify indentation of "=" *)
-    let should_indent =
-      (not (ParsetreeViewer.is_braced_expr rhs))
-      && ParsetreeViewer.is_binary_expression rhs
-    in
-    let doc =
-      Doc.group
-        (Doc.concat
-           [
-             print_expression_with_comments ~state lhs cmt_tbl;
-             Doc.text " =";
-             (if should_indent then
-                Doc.group (Doc.indent (Doc.concat [Doc.line; rhs_doc]))
-              else Doc.concat [Doc.space; rhs_doc]);
-           ])
-    in
-    match expr.pexp_attributes with
-    | [] -> doc
-    | attrs ->
-      Doc.group (Doc.concat [print_attributes ~state attrs cmt_tbl; doc]))
-  | Pexp_apply
-      {
-        funct =
-          {
-            pexp_desc =
-              Pexp_ident
-                {txt = Longident.Ldot (Lident "Primitive_dict", "make")};
-          };
-        args = [(Nolabel, key_values)];
-      }
-    when Res_parsetree_viewer.is_tuple_array key_values ->
-    Doc.concat
-      [
-        Doc.text "dict{";
-        print_comments_inside cmt_tbl expr.pexp_loc;
-        print_literal_dict_expr ~state key_values cmt_tbl;
-        Doc.rbrace;
-      ]
-  | Pexp_apply
-      {
         funct =
           {
             pexp_desc = Pexp_ident {txt = Longident.Ldot (Lident "Array", "get")};
           };
         args = [(Nolabel, parent_expr); (Nolabel, member_expr)];
       }
-    when not (ParsetreeViewer.is_rewritten_underscore_apply_sugar parent_expr)
+    when not (Parsetree_viewer.is_rewritten_underscore_apply_sugar parent_expr)
     ->
     (* Don't print the Array.get(_, 0) sugar a.k.a. (__x) => Array.get(__x, 0) as _[0] *)
     let member =
       let member_doc =
         let doc = print_expression_with_comments ~state member_expr cmt_tbl in
-        match Parens.expr member_expr with
+        match Parens.expr_allowing_coercion member_expr with
         | Parens.Parenthesized -> add_parens doc
         | Braced braces -> print_braces doc member_expr braces
         | Nothing -> doc
       in
       let should_inline =
         match member_expr.pexp_desc with
-        | Pexp_constant _ | Pexp_ident _ -> true
+        | Pexp_constant _ | Pexp_ident _ | Pexp_braces _ -> true
         | _ -> false
       in
       if should_inline then member_doc
@@ -4326,14 +4509,14 @@ and print_pexp_apply ~state expr cmt_tbl =
     let member =
       let member_doc =
         let doc = print_expression_with_comments ~state member_expr cmt_tbl in
-        match Parens.expr member_expr with
+        match Parens.expr_allowing_coercion member_expr with
         | Parens.Parenthesized -> add_parens doc
         | Braced braces -> print_braces doc member_expr braces
         | Nothing -> doc
       in
       let should_inline =
         match member_expr.pexp_desc with
-        | Pexp_constant _ | Pexp_ident _ -> true
+        | Pexp_constant _ | Pexp_ident _ | Pexp_braces _ -> true
         | _ -> false
       in
       if should_inline then member_doc
@@ -4342,21 +4525,15 @@ and print_pexp_apply ~state expr cmt_tbl =
           [Doc.indent (Doc.concat [Doc.soft_line; member_doc]); Doc.soft_line]
     in
     let should_indent_target_expr =
-      if ParsetreeViewer.is_braced_expr target_expr then false
+      if Parsetree_viewer.is_braced_expr target_expr then false
       else
-        ParsetreeViewer.is_binary_expression target_expr
+        Parsetree_viewer.is_binary_expression target_expr
         ||
         match target_expr with
-        | {
-         pexp_attributes = [({Location.txt = "res.ternary"}, _)];
-         pexp_desc = Pexp_ifthenelse (if_expr, _, _);
-        } ->
-          ParsetreeViewer.is_binary_expression if_expr
-          || ParsetreeViewer.has_attributes if_expr.pexp_attributes
-        | {pexp_desc = Pexp_newtype _} -> false
-        | e ->
-          ParsetreeViewer.has_attributes e.pexp_attributes
-          || ParsetreeViewer.is_array_access e
+        | {pexp_attributes = []; pexp_desc = Pexp_ternary (if_expr, _, _)} ->
+          Parsetree_viewer.is_binary_expression if_expr
+          || if_expr.pexp_attributes <> []
+        | e -> e.pexp_attributes <> [] || Parsetree_viewer.is_array_access e
     in
     let target_expr =
       let doc = print_expression_with_comments ~state target_expr cmt_tbl in
@@ -4388,7 +4565,7 @@ and print_pexp_apply ~state expr cmt_tbl =
   | Pexp_apply {funct = call_expr; args; partial} ->
     let args =
       List.map
-        (fun (lbl, arg) -> (lbl, ParsetreeViewer.rewrite_underscore_apply arg))
+        (fun (lbl, arg) -> (lbl, Parsetree_viewer.rewrite_underscore_apply arg))
         args
     in
     let attrs = expr.pexp_attributes in
@@ -4405,47 +4582,41 @@ and print_pexp_apply ~state expr cmt_tbl =
       | Braced braces -> print_braces doc call_expr braces
       | Nothing -> doc
     in
-    if ParsetreeViewer.requires_special_callback_printing_first_arg args then
-      let args_doc =
-        print_arguments_with_callback_in_first_position ~state ~partial args
-          cmt_tbl
-      in
-      Doc.concat
-        [print_attributes ~state attrs cmt_tbl; call_expr_doc; args_doc]
-    else if ParsetreeViewer.requires_special_callback_printing_last_arg args
-    then
-      let args_doc =
-        print_arguments_with_callback_in_last_position ~state ~partial args
-          cmt_tbl
-      in
-      (*
-       * Fixes the following layout (the `[` and `]` should break):
-       *   [fn(x => {
-       *     let _ = x
-       *   }), fn(y => {
-       *     let _ = y
-       *   }), fn(z => {
-       *     let _ = z
-       *   })]
-       * See `Doc.willBreak documentation in interface file for more context.
-       * Context:
-       *  https://github.com/rescript-lang/syntax/issues/111
-       *  https://github.com/rescript-lang/syntax/issues/166
-       *)
-      let maybe_break_parent =
-        if Doc.will_break args_doc then Doc.break_parent else Doc.nil
-      in
-      Doc.concat
-        [
-          maybe_break_parent;
-          print_attributes ~state attrs cmt_tbl;
-          call_expr_doc;
-          args_doc;
-        ]
-    else
-      let args_doc = print_arguments ~state ~partial args cmt_tbl in
-      Doc.concat
-        [print_attributes ~state attrs cmt_tbl; call_expr_doc; args_doc]
+    let requires_regular_layout =
+      List.exists (argument_requires_regular_layout cmt_tbl) args
+    in
+    let args_doc, maybe_break_parent =
+      if
+        (not requires_regular_layout)
+        && Parsetree_viewer.requires_special_callback_printing_first_arg args
+      then
+        ( print_arguments_with_callback_in_first_position ~state ~partial args
+            cmt_tbl,
+          Doc.nil )
+      else if
+        (not requires_regular_layout)
+        && Parsetree_viewer.requires_special_callback_printing_last_arg args
+      then
+        let args_doc =
+          print_arguments_with_callback_in_last_position ~state ~partial args
+            cmt_tbl
+        in
+        (* Propagate breaks from the callback layout to enclosing groups, such
+         * as an array containing multiline calls. See Doc.will_break and
+         * https://github.com/rescript-lang/syntax/issues/111. *)
+        let maybe_break_parent =
+          if Doc.will_break args_doc then Doc.break_parent else Doc.nil
+        in
+        (args_doc, maybe_break_parent)
+      else (print_arguments ~state ~partial args cmt_tbl, Doc.nil)
+    in
+    Doc.concat
+      [
+        maybe_break_parent;
+        print_attributes ~state attrs cmt_tbl;
+        call_expr_doc;
+        args_doc;
+      ]
   | _ -> assert false
 
 and print_jsx_unary_tag ~state tag_name props expr_loc cmt_tbl =
@@ -4455,7 +4626,7 @@ and print_jsx_unary_tag ~state tag_name props expr_loc cmt_tbl =
   let tag_has_trailing_comment = has_trailing_comments cmt_tbl tag_loc in
   let tag_has_no_props = List.length props == 0 in
   let closing_token_loc =
-    ParsetreeViewer.unary_element_closing_token expr_loc
+    Parsetree_viewer.unary_element_closing_token expr_loc
   in
   let props_doc =
     if tag_has_no_props then
@@ -4492,6 +4663,79 @@ and print_jsx_unary_tag ~state tag_name props expr_loc cmt_tbl =
          closing_tag_doc;
        ])
 
+(* Standalone JSX comments are trivia, not expression children. Keep their
+   delimiters inside braces so future literal text cannot absorb them. *)
+and join_jsx_items items =
+  let rec loop = function
+    | [] -> Doc.nil
+    | [(_, doc)] -> doc
+    | (loc, doc) :: ((next_loc, _) :: _ as rest) ->
+      let separator =
+        if
+          next_loc.Location.loc_start.pos_lnum
+          > loc.Location.loc_end.pos_lnum + 1
+        then Doc.concat [Doc.hard_line; Doc.hard_line]
+        else Doc.hard_line
+      in
+      Doc.concat [doc; separator; loop rest]
+  in
+  loop items
+
+and jsx_comment_items comments =
+  let comments = List.map Comment.to_block_if_safe comments in
+  let comment_loc comment =
+    Option.value (Comment.jsx_container comment) ~default:(Comment.loc comment)
+  in
+  let rec group_comments acc previous = function
+    | comment :: rest
+      when Comment.jsx_container previous = Comment.jsx_container comment
+           && (Option.is_some (Comment.jsx_container comment)
+              || (Comment.loc comment).loc_start.pos_lnum
+                 <= (Comment.loc previous).loc_end.pos_lnum + 1) ->
+      group_comments (comment :: acc) comment rest
+    | rest -> (List.rev acc, rest)
+  in
+  let rec print_comments = function
+    | [] -> Doc.nil
+    | comment :: rest -> (
+      let doc =
+        if Comment.is_single_line_comment comment then
+          Doc.concat [Doc.text ("//" ^ Comment.txt comment); Doc.break_parent]
+        else print_multiline_comment_content (Comment.txt comment)
+      in
+      match rest with
+      | [] -> doc
+      | next :: _ ->
+        let diff =
+          (Comment.loc next).loc_start.pos_lnum
+          - (Comment.loc comment).loc_end.pos_lnum
+        in
+        let sep =
+          if diff > 1 then Doc.concat [Doc.hard_line; Doc.hard_line]
+          else if diff > 0 || Comment.is_single_line_comment comment then
+            Doc.hard_line
+          else Doc.line
+        in
+        Doc.concat [doc; sep; print_comments rest])
+  in
+  let rec loop = function
+    | [] -> []
+    | comment :: rest ->
+      let group, rest = group_comments [comment] comment rest in
+      let loc = comment_loc comment in
+      let last = comment_loc (List.hd (List.rev group)) in
+      ({loc with loc_end = last.loc_end}, add_braces (print_comments group))
+      :: loop rest
+  in
+  loop comments
+
+and print_jsx_comment_container comments_tbl loc =
+  match Hashtbl.find_opt comments_tbl loc with
+  | None -> Doc.nil
+  | Some comments ->
+    Hashtbl.remove comments_tbl loc;
+    join_jsx_items (jsx_comment_items comments)
+
 and print_jsx_container_tag ~state tag_name
     (opening_greater_than : Lexing.position) props
     (children : Parsetree.jsx_children)
@@ -4505,12 +4749,8 @@ and print_jsx_container_tag ~state tag_name
       loc_ghost = false;
     }
   in
-  let _opening_greater_than_has_leading_comments, opening_greater_than_doc =
-    let has_leading_comments =
-      has_leading_comments cmt_tbl opening_greater_than_loc
-    in
-    ( has_leading_comments,
-      print_comments Doc.greater_than cmt_tbl opening_greater_than_loc )
+  let opening_greater_than_doc =
+    print_comments Doc.greater_than cmt_tbl opening_greater_than_loc
   in
   let formatted_props = print_jsx_props ~state props cmt_tbl in
   (* <div className="test" /> *)
@@ -4520,13 +4760,8 @@ and print_jsx_container_tag ~state tag_name
     | [] -> false
   in
   let line_sep = get_line_sep_for_jsx_children children in
-  let print_children children =
-    Doc.concat
-      [
-        Doc.indent
-          (Doc.concat [Doc.line; print_jsx_children ~state children cmt_tbl]);
-        line_sep;
-      ]
+  let indent_children doc =
+    Doc.concat [Doc.indent (Doc.concat [line_sep; doc]); line_sep]
   in
 
   (* comments between the opening and closing tag *)
@@ -4536,7 +4771,7 @@ and print_jsx_container_tag ~state tag_name
     | None -> Doc.nil
     | Some closing_tag ->
       let closing_tag_loc =
-        ParsetreeViewer.container_element_closing_tag_loc closing_tag
+        Parsetree_viewer.container_element_closing_tag_loc closing_tag
       in
       let closing_name =
         print_jsx_name closing_tag.jsx_closing_container_tag_name.txt
@@ -4584,9 +4819,12 @@ and print_jsx_container_tag ~state tag_name
               ]);
          Doc.concat
            [
-             (if has_children then print_children children
+             (if has_children then
+                indent_children (print_jsx_children ~state children cmt_tbl)
               else if not has_comments_inside then Doc.soft_line
-              else print_comments_inside cmt_tbl pexp_loc);
+              else
+                indent_children
+                  (print_jsx_comment_container cmt_tbl.inside pexp_loc));
              closing_element_doc;
            ];
        ])
@@ -4614,13 +4852,18 @@ and print_jsx_fragment ~state (opening_greater_than : Lexing.position)
     (Doc.concat
        [
          opening;
-         Doc.indent
-           (Doc.concat [Doc.line; print_jsx_children ~state children cmt_tbl]);
-         (if has_children then line_sep else Doc.nil);
+         (let doc =
+            if has_children then print_jsx_children ~state children cmt_tbl
+            else print_jsx_comment_container cmt_tbl.inside fragment_loc
+          in
+          if Doc.is_nil doc then doc
+          else Doc.concat [Doc.indent (Doc.concat [line_sep; doc]); line_sep]);
          closing;
        ])
 
 and get_line_sep_for_jsx_children (children : Parsetree.jsx_children) =
+  (* Single children stay inline when they fit, otherwise indent between the
+     tags. Literal JSX text will need to ignore this formatting whitespace. *)
   if
     List.length children > 1
     || List.exists
@@ -4629,79 +4872,157 @@ and get_line_sep_for_jsx_children (children : Parsetree.jsx_children) =
            | _ -> false)
          children
   then Doc.hard_line
-  else Doc.line
+  else Doc.soft_line
 
 and print_jsx_children ~state (children : Parsetree.jsx_children) cmt_tbl =
   let open Parsetree in
   let get_loc (expr : Parsetree.expression) =
-    let braces =
-      expr.pexp_attributes
-      |> List.find_map (fun (attr, _) ->
-             match attr with
-             | {Location.txt = "res.braces"; loc} -> Some loc
-             | _ -> None)
-    in
-    match braces with
-    | None -> expr.pexp_loc
-    | Some loc -> loc
+    match Parsetree_viewer.process_braces expr with
+    | None, _ -> expr.pexp_loc
+    | Some loc, _ -> loc
   in
-  let sep = get_line_sep_for_jsx_children children in
   let print_expr (expr : Parsetree.expression) =
-    let leading_line_comment_present =
-      has_leading_line_comment cmt_tbl expr.pexp_loc
-    in
-    let expr_doc = print_expression_with_comments ~state expr cmt_tbl in
-    let add_parens_or_braces expr_doc =
-      (* {(20: int)} make sure that we also protect the expression inside *)
-      let inner_doc =
-        if Parens.braced_expr expr then add_parens expr_doc else expr_doc
+    let loc = get_loc expr in
+    match expr.pexp_desc with
+    | Pexp_jsx_element _ -> print_expression_with_comments ~state expr cmt_tbl
+    | _ ->
+      let has_line_comment =
+        has_leading_line_comment cmt_tbl loc
+        || has_any_trailing_line_comment cmt_tbl loc
+        || has_leading_line_comment cmt_tbl expr.pexp_loc
+        || has_any_trailing_line_comment cmt_tbl expr.pexp_loc
       in
-      if leading_line_comment_present then add_braces inner_doc
-      else Doc.concat [Doc.lbrace; inner_doc; Doc.rbrace]
-    in
-    match Parens.jsx_child_expr expr with
-    | Nothing -> print_comments expr_doc cmt_tbl (get_loc expr)
-    | Parenthesized -> add_parens_or_braces expr_doc
-    | Braced braces_loc ->
-      print_comments (add_parens_or_braces expr_doc) cmt_tbl braces_loc
+      let has_comments =
+        has_leading_comments cmt_tbl loc
+        || has_trailing_comments cmt_tbl loc
+        || has_leading_comments cmt_tbl expr.pexp_loc
+        || has_trailing_comments cmt_tbl expr.pexp_loc
+      in
+      (* Consume comments before printing subnodes that may share these
+         locations. Remaining comments belong inside the expression's braces. *)
+      let leading = print_leading_comments Doc.nil cmt_tbl.leading loc in
+      let inner_leading =
+        print_leading_comments Doc.nil cmt_tbl.leading expr.pexp_loc
+      in
+      let inner_trailing =
+        print_trailing_comments Doc.nil cmt_tbl.trailing expr.pexp_loc
+      in
+      let trailing = print_trailing_comments Doc.nil cmt_tbl.trailing loc in
+      let rec print_child_expr expr =
+        match expr.pexp_desc with
+        | Pexp_braces {expr = inner}
+          when Parsetree_viewer.is_block_expr inner && expr.pexp_attributes = []
+          ->
+          print_child_expr inner
+        | Pexp_let _ | Pexp_sequence _ | Pexp_letexception _ | Pexp_letmodule _
+        | Pexp_open _
+          when expr.pexp_attributes = [] ->
+          print_expression_block ~state ~braces:false expr cmt_tbl
+        | _ ->
+          let doc = print_expression_with_comments ~state expr cmt_tbl in
+          if Parens.braced_expr expr then add_parens doc else doc
+      in
+      let expr_doc = print_child_expr expr in
+      let wrap doc =
+        if has_comments || Parsetree_viewer.is_block_expr expr then
+          add_braces doc
+        else Doc.concat [Doc.lbrace; doc; Doc.rbrace]
+      in
+      wrap
+        (Doc.concat
+           [
+             leading;
+             inner_leading;
+             expr_doc;
+             inner_trailing;
+             trailing;
+             (if has_line_comment then Doc.break_parent else Doc.nil);
+           ])
   in
-  match children with
-  | [] -> Doc.nil
-  | children ->
-    let rec visit acc children =
-      match children with
-      | [] -> acc
-      | [x] -> Doc.concat [acc; print_expr x]
-      | x :: (y :: _ as rest) ->
-        let end_line_x =
-          let loc = get_loc x in
-          loc.loc_end.pos_lnum
+  let items =
+    List.concat_map
+      (fun expr ->
+        let loc = get_loc expr in
+        List.iter
+          (fun tbl ->
+            List.iter
+              (fun key ->
+                match Hashtbl.find_opt tbl key with
+                | None -> ()
+                | Some comments ->
+                  Hashtbl.replace tbl key
+                    (List.map Comment.to_block_if_safe comments))
+              (if loc = expr.pexp_loc then [loc] else [loc; expr.pexp_loc]))
+          [cmt_tbl.leading; cmt_tbl.trailing];
+        let standalone comment =
+          Option.is_some (Comment.jsx_container comment)
+          ||
+          match expr.pexp_desc with
+          | Pexp_jsx_element _ -> true
+          | Pexp_braces _ ->
+            let c = Comment.loc comment in
+            c.loc_end.pos_cnum <= loc.loc_start.pos_cnum
+            || c.loc_start.pos_cnum >= loc.loc_end.pos_cnum
+          | _ -> (Comment.loc comment).loc_start.pos_lnum > loc.loc_end.pos_lnum
         in
-        let start_line_y =
-          let loc = get_loc y in
-          loc.loc_start.pos_lnum
+        let extract ~leading tbl key =
+          match Hashtbl.find_opt tbl key with
+          | None -> []
+          | Some comments ->
+            (* Only retain comments adjacent to the expression, so extracting
+               a standalone container cannot reorder intervening comments. *)
+            let rec split = function
+              | comment :: rest when not (standalone comment) ->
+                let inside, outside = split rest in
+                (comment :: inside, outside)
+              | outside -> ([], outside)
+            in
+            let inside, outside =
+              if leading then
+                let inside, outside = split (List.rev comments) in
+                (List.rev inside, List.rev outside)
+              else split comments
+            in
+            if inside = [] then Hashtbl.remove tbl key
+            else Hashtbl.replace tbl key inside;
+            outside
         in
-        let lines_between = start_line_y - end_line_x - 1 in
-        let leading_single_line_comments =
-          get_leading_line_comment_count cmt_tbl (get_loc y)
+        let extract_both ~leading tbl =
+          let outer = extract ~leading tbl loc in
+          if loc = expr.pexp_loc then outer
+          else outer @ extract ~leading tbl expr.pexp_loc
         in
-        (* If there are lines between the jsx elements, we preserve at least one line *)
-        if
-          (* Unless they are all comments *)
-          (* The edge case of comment followed by blank line is not caught here *)
-          lines_between > 0 && not (lines_between = leading_single_line_comments)
-        then
-          let doc = Doc.concat [print_expr x; sep; Doc.hard_line] in
-          visit (Doc.concat [acc; doc]) rest
-        else
-          let doc = Doc.concat [print_expr x; sep] in
-          visit (Doc.concat [acc; doc]) rest
-    in
-    visit Doc.nil children
+        let leading = extract_both ~leading:true cmt_tbl.leading in
+        let trailing = extract_both ~leading:false cmt_tbl.trailing in
+        let item_loc =
+          (* Comments retained inside an expression occupy lines too. *)
+          let loc_start =
+            match get_first_leading_comment cmt_tbl loc with
+            | Some comment -> (Comment.loc comment).loc_start
+            | None -> loc.loc_start
+          in
+          let loc_end =
+            List.fold_left
+              (fun end_pos comment ->
+                let comment_end = (Comment.loc comment).loc_end in
+                if comment_end.pos_cnum > end_pos.Lexing.pos_cnum then
+                  comment_end
+                else end_pos)
+              loc.loc_end
+              (Option.value (Hashtbl.find_opt cmt_tbl.trailing loc) ~default:[])
+          in
+          {loc with loc_start; loc_end}
+        in
+        jsx_comment_items leading
+        @ [(item_loc, print_expr expr)]
+        @ jsx_comment_items trailing)
+      children
+  in
+  join_jsx_items items
 
 and print_jsx_prop ~state prop cmt_tbl =
   let open Parsetree in
-  let prop_loc = ParsetreeViewer.get_jsx_prop_loc prop in
+  let prop_loc = Parsetree_viewer.get_jsx_prop_loc prop in
   let doc =
     match prop with
     | JSXPropPunning (is_optional, name) ->
@@ -4714,9 +5035,12 @@ and print_jsx_prop ~state prop cmt_tbl =
       in
       let value_doc =
         let leading_line_comment_present =
-          (* If the value expression has braces, these will be representend as an attribute containing the brace range *)
-          (* comment assignment is a little weird that this point, it will be assigned to a child node of the value expression *)
-          match (Parens.jsx_prop_expr value, value.pexp_desc) with
+          (* A leading comment on a braced application may be attached to
+             the function or first argument rather than the wrapper. *)
+          match
+            ( Parens.jsx_prop_expr value,
+              (Parsetree_viewer.unwrap_braces value).pexp_desc )
+          with
           | ( Braced _,
               Parsetree.Pexp_apply {funct = fun_expr; args = (_, head_arg) :: _}
             ) ->
@@ -4731,7 +5055,15 @@ and print_jsx_prop ~state prop cmt_tbl =
           let inner_doc =
             if Parens.braced_expr value then add_parens doc else doc
           in
-          if leading_line_comment_present then add_braces inner_doc
+          let multiline_before_value =
+            match value.pexp_desc with
+            | Pexp_braces {expr = inner; braces_loc} ->
+              braces_loc.loc_start.pos_lnum + 1
+              < inner.pexp_loc.loc_start.pos_lnum
+            | _ -> false
+          in
+          if leading_line_comment_present || multiline_before_value then
+            add_braces ~force_break:true inner_doc
           else Doc.concat [Doc.lbrace; inner_doc; Doc.rbrace]
         | _ -> doc
       in
@@ -4752,7 +5084,7 @@ and print_jsx_prop ~state prop cmt_tbl =
            [
              Doc.lbrace;
              Doc.dotdotdot;
-             print_expression_with_comments ~state value cmt_tbl;
+             print_expression_with_comments_and_parens ~state value cmt_tbl;
              Doc.rbrace;
            ])
   in
@@ -4782,24 +5114,23 @@ and print_jsx_name (tag_name : Parsetree.jsx_tag_name) =
     let printed = segs |> List.map (print_ident_like ~allow_uident:true) in
     Doc.join ~sep:Doc.dot printed
 
+and print_callback_label = function
+  | Asttypes.Nolabel -> Doc.nil
+  | Asttypes.Labelled {txt} ->
+    Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal]
+  | Asttypes.Optional {txt} ->
+    Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal; Doc.question]
+
 and print_arguments_with_callback_in_first_position ~state ~partial args cmt_tbl
     =
-  (* Because the same subtree gets printed twice, we need to copy the cmt_tbl.
-   * consumed comments need to be marked not-consumed and reprinted…
-   * Cheng's different comment algorithm will solve this. *)
+  (* Printing consumes comments from the table. Each alternative layout needs
+   * its own copy so it can print the same subtree with all its comments. *)
   let state = State.next_custom_layout state in
-  let cmt_tbl_copy = CommentTable.copy cmt_tbl in
+  let cmt_tbl_copy = Comment_table.copy cmt_tbl in
   let callback, printed_args =
     match args with
     | (lbl, expr) :: args ->
-      let lbl_doc =
-        match lbl with
-        | Asttypes.Nolabel -> Doc.nil
-        | Asttypes.Labelled {txt} ->
-          Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal]
-        | Asttypes.Optional {txt} ->
-          Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal; Doc.question]
-      in
+      let lbl_doc = print_callback_label lbl in
       let callback =
         Doc.concat
           [
@@ -4870,24 +5201,16 @@ and print_arguments_with_callback_in_first_position ~state ~partial args cmt_tbl
 
 and print_arguments_with_callback_in_last_position ~state ~partial args cmt_tbl
     =
-  (* Because the same subtree gets printed twice, we need to copy the cmt_tbl.
-   * consumed comments need to be marked not-consumed and reprinted…
-   * Cheng's different comment algorithm will solve this. *)
+  (* Printing consumes comments from the table. Each alternative layout needs
+   * its own copy so it can print the same subtree with all its comments. *)
   let state = state |> State.next_custom_layout in
-  let cmt_tbl_copy = CommentTable.copy cmt_tbl in
-  let cmt_tbl_copy2 = CommentTable.copy cmt_tbl in
+  let cmt_tbl_copy = Comment_table.copy cmt_tbl in
+  let cmt_tbl_copy2 = Comment_table.copy cmt_tbl in
   let rec loop acc args =
     match args with
     | [] -> (lazy Doc.nil, lazy Doc.nil, lazy Doc.nil)
     | [(lbl, expr)] ->
-      let lbl_doc =
-        match lbl with
-        | Asttypes.Nolabel -> Doc.nil
-        | Asttypes.Labelled {txt} ->
-          Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal]
-        | Asttypes.Optional {txt} ->
-          Doc.concat [Doc.tilde; print_ident_like txt; Doc.equal; Doc.question]
-      in
+      let lbl_doc = print_callback_label lbl in
       let callback_fits_on_one_line =
         lazy
           (let pexp_fun_doc =
@@ -4925,7 +5248,7 @@ and print_arguments_with_callback_in_last_position ~state ~partial args cmt_tbl
    *   MyModuleBlah.toList(argument)
    * )
    *)
-  let arugments_fit_on_one_line =
+  let arguments_fit_on_one_line =
     lazy
       (Doc.concat
          [
@@ -4969,7 +5292,7 @@ and print_arguments_with_callback_in_last_position ~state ~partial args cmt_tbl
     Doc.custom_layout
       [
         Lazy.force fits_on_one_line;
-        Lazy.force arugments_fit_on_one_line;
+        Lazy.force arguments_fit_on_one_line;
         Lazy.force break_all_args;
       ]
 
@@ -4992,21 +5315,32 @@ and print_arguments ~state ~partial
           Doc.rparen;
         ]
     else Doc.text "()"
-  | [(Nolabel, arg)] when ParsetreeViewer.is_huggable_expression arg ->
+  | [(Nolabel, arg)] when Parsetree_viewer.is_huggable_expression arg ->
     let arg_doc =
       let doc = print_expression_with_comments ~state arg cmt_tbl in
-      match Parens.expr arg with
+      match Parens.expr_allowing_coercion arg with
       | Parens.Parenthesized -> add_parens doc
       | Braced braces -> print_braces doc arg braces
       | Nothing -> doc
     in
     Doc.concat [Doc.lparen; arg_doc; Doc.rparen]
   | args ->
+    (* Flush a callback's line comment before closing the argument list, so
+     * reparsing cannot attach it to an enclosing call instead. *)
+    let force_break =
+      List.exists
+        (fun ((_, arg) as argument) ->
+          Parsetree_viewer.is_fun_expr arg
+          && (has_any_trailing_line_comment cmt_tbl
+                (Parsetree_viewer.argument_loc argument)
+             || has_any_trailing_line_comment cmt_tbl arg.pexp_loc))
+        args
+    in
     (* Avoid printing trailing comma when there is ... in function application *)
     let printed_args =
       List.map (fun arg -> print_argument ~state arg cmt_tbl) args
     in
-    Doc.group
+    Doc.breakable_group ~force_break
       (Doc.concat
          [
            Doc.lparen;
@@ -5043,7 +5377,7 @@ and print_argument ~state (arg_lbl, arg) cmt_tbl =
         pexp_attributes = [];
         pexp_desc = Pexp_ident {txt = Longident.Lident name};
       } )
-    when lbl = name && not (ParsetreeViewer.is_braced_expr arg) ->
+    when lbl = name ->
     let loc = {l0 with loc_end = arg.pexp_loc.loc_end} in
     let doc = Doc.concat [Doc.tilde; print_ident_like lbl] in
     print_comments doc cmt_tbl loc
@@ -5052,11 +5386,10 @@ and print_argument ~state (arg_lbl, arg) cmt_tbl =
       {
         pexp_desc =
           Pexp_constraint
-            ( ({pexp_desc = Pexp_ident {txt = Longident.Lident name}} as arg_expr),
-              typ );
+            ({pexp_desc = Pexp_ident {txt = Longident.Lident name}}, typ);
         pexp_attributes = [];
       } )
-    when lbl = name && not (ParsetreeViewer.is_braced_expr arg_expr) ->
+    when lbl = name ->
     let loc = {l0 with loc_end = arg.pexp_loc.loc_end} in
     let doc =
       Doc.concat
@@ -5098,7 +5431,7 @@ and print_argument ~state (arg_lbl, arg) cmt_tbl =
     in
     let printed_expr =
       let doc = print_expression_with_comments ~state expr cmt_tbl in
-      match Parens.expr expr with
+      match Parens.expr_allowing_coercion expr with
       | Parenthesized -> add_parens doc
       | Braced braces -> print_braces doc expr braces
       | Nothing -> doc
@@ -5122,9 +5455,9 @@ and print_cases ~state (cases : Parsetree.case list) cmt_tbl =
                  {
                    n.Parsetree.pc_lhs.ppat_loc with
                    loc_end =
-                     (match ParsetreeViewer.process_braces_attr n.pc_rhs with
+                     (match Parsetree_viewer.process_braces n.pc_rhs with
                      | None, _ -> n.pc_rhs.pexp_loc.loc_end
-                     | Some ({loc}, _), _ -> loc.Location.loc_end);
+                     | Some loc, _ -> loc.Location.loc_end);
                  })
                ~print:(print_case ~state) ~nodes:cases cmt_tbl;
            ];
@@ -5133,18 +5466,15 @@ and print_cases ~state (cases : Parsetree.case list) cmt_tbl =
        ])
 
 and print_case ~state (case : Parsetree.case) cmt_tbl =
+  let is_block_rhs = Parsetree_viewer.is_block_expr case.pc_rhs in
   let rhs =
-    match case.pc_rhs.pexp_desc with
-    | Pexp_let _ | Pexp_letmodule _ | Pexp_letexception _ | Pexp_open _
-    | Pexp_sequence _ ->
-      print_expression_block ~state
-        ~braces:(ParsetreeViewer.is_braced_expr case.pc_rhs)
-        case.pc_rhs cmt_tbl
-    | _ -> (
+    if is_block_rhs then
+      print_expression_block ~state ~braces:false case.pc_rhs cmt_tbl
+    else
       let doc = print_expression_with_comments ~state case.pc_rhs cmt_tbl in
       match Parens.expr case.pc_rhs with
       | Parenthesized -> add_parens doc
-      | _ -> doc)
+      | _ -> doc
   in
 
   let guard =
@@ -5156,16 +5486,18 @@ and print_case ~state (case : Parsetree.case) cmt_tbl =
            [
              Doc.line;
              Doc.text "if ";
-             print_expression_with_comments ~state expr cmt_tbl;
+             print_expression_with_comments_and_parens ~state expr cmt_tbl;
            ])
   in
   let should_inline_rhs =
-    match case.pc_rhs.pexp_desc with
-    | Pexp_construct ({txt = Longident.Lident ("()" | "true" | "false")}, _)
-    | Pexp_constant _ | Pexp_ident _ ->
-      true
-    | _ when ParsetreeViewer.is_huggable_rhs case.pc_rhs -> true
-    | _ -> false
+    if is_block_rhs then false
+    else
+      match case.pc_rhs.pexp_desc with
+      | Pexp_construct ({txt = Longident.Lident ("()" | "true" | "false")}, _)
+      | Pexp_constant _ | Pexp_ident _ ->
+        true
+      | _ when Parsetree_viewer.is_huggable_rhs case.pc_rhs -> true
+      | _ -> false
   in
   let should_indent_pattern =
     match case.pc_lhs.ppat_desc with
@@ -5196,12 +5528,12 @@ and print_expr_fun_parameters ~state ~in_callback ~async ~has_constraint
   match parameters with
   (* let f = _ => () *)
   | [
-   ParsetreeViewer.Parameter
+   Parsetree_viewer.Parameter
      {
        attrs = [];
        lbl = Nolabel;
        default_expr = None;
-       pat = {Parsetree.ppat_desc = Ppat_any; ppat_loc};
+       pat = {Parsetree.ppat_desc = Ppat_any; ppat_loc; ppat_attributes = []};
      };
   ] ->
     let any =
@@ -5211,7 +5543,7 @@ and print_expr_fun_parameters ~state ~in_callback ~async ~has_constraint
     if async then add_async any else any
   (* let f = a => () *)
   | [
-   ParsetreeViewer.Parameter
+   Parsetree_viewer.Parameter
      {
        attrs = [];
        lbl = Nolabel;
@@ -5237,13 +5569,17 @@ and print_expr_fun_parameters ~state ~in_callback ~async ~has_constraint
     print_comments txt_doc cmt_tbl string_loc.loc
   (* let f = () => () *)
   | [
-   ParsetreeViewer.Parameter
+   Parsetree_viewer.Parameter
      {
        attrs = [];
        lbl = Nolabel;
        default_expr = None;
        pat =
-         {ppat_desc = Ppat_construct ({txt = Longident.Lident "()"; loc}, None)};
+         {
+           ppat_desc =
+             Ppat_construct ({txt = Longident.Lident "()"; loc}, {txt = []});
+           ppat_attributes = [];
+         };
      };
   ] ->
     let doc =
@@ -5262,7 +5598,7 @@ and print_expr_fun_parameters ~state ~in_callback ~async ~has_constraint
       let lparen = Doc.lparen in
       if async then add_async lparen else lparen
     in
-    let should_hug = ParsetreeViewer.parameters_should_hug parameters in
+    let should_hug = Parsetree_viewer.parameters_should_hug parameters in
     let printed_paramaters =
       Doc.concat
         [
@@ -5291,7 +5627,7 @@ and print_expr_fun_parameters ~state ~in_callback ~async ~has_constraint
 
 and print_exp_fun_parameter ~state parameter cmt_tbl =
   match parameter with
-  | ParsetreeViewer.NewTypes {attrs; locs = lbls} ->
+  | Parsetree_viewer.NewTypes {attrs; locs = lbls} ->
     Doc.group
       (Doc.concat
          [
@@ -5325,35 +5661,43 @@ and print_exp_fun_parameter ~state parameter cmt_tbl =
           {ppat_desc = Ppat_var string_loc; ppat_attributes} )
         when lbl = string_loc.txt ->
         (* ~d *)
-        Doc.concat
-          [
-            print_attributes ~state ppat_attributes cmt_tbl;
-            Doc.text "~";
-            print_ident_like lbl;
-          ]
+        print_comments
+          (Doc.concat
+             [
+               print_attributes ~state ppat_attributes cmt_tbl;
+               Doc.text "~";
+               print_ident_like lbl;
+             ])
+          cmt_tbl pattern.ppat_loc
       | ( (Labelled {txt = lbl} | Optional {txt = lbl}),
           {
-            ppat_desc = Ppat_constraint ({ppat_desc = Ppat_var {txt}}, typ);
+            ppat_desc =
+              Ppat_constraint
+                (({ppat_desc = Ppat_var {txt}} as var_pattern), typ);
             ppat_attributes;
           } )
         when lbl = txt ->
         (* ~d: e *)
-        Doc.concat
-          [
-            print_attributes ~state ppat_attributes cmt_tbl;
-            Doc.text "~";
-            print_ident_like lbl;
-            Doc.text ": ";
-            print_typ_expr ~state typ cmt_tbl;
-          ]
+        print_comments
+          (Doc.concat
+             [
+               print_attributes ~state ppat_attributes cmt_tbl;
+               print_comments
+                 (Doc.concat [Doc.text "~"; print_ident_like lbl])
+                 cmt_tbl var_pattern.ppat_loc;
+               Doc.text ": ";
+               print_typ_expr ~state typ cmt_tbl;
+             ])
+          cmt_tbl pattern.ppat_loc
       | (Labelled {txt = lbl} | Optional {txt = lbl}), pattern ->
-        (* ~b as c *)
+        (* ~b as c: the parser puts attributes before [~b] on [c] *)
         Doc.concat
           [
+            print_attributes ~state pattern.ppat_attributes cmt_tbl;
             Doc.text "~";
             print_ident_like lbl;
             Doc.text " as ";
-            print_pattern ~state pattern cmt_tbl;
+            print_pattern ~state {pattern with ppat_attributes = []} cmt_tbl;
           ]
     in
     let optional_label_suffix =
@@ -5362,9 +5706,7 @@ and print_exp_fun_parameter ~state parameter cmt_tbl =
       | _ -> Doc.nil
     in
     let doc =
-      Doc.group
-        (Doc.concat
-           [attrs; label_with_pattern; default_expr_doc; optional_label_suffix])
+      Doc.group (Doc.concat [attrs; label_with_pattern; default_expr_doc])
     in
     let lbl_loc = Asttypes.get_lbl_loc lbl in
     let cmt_loc =
@@ -5372,10 +5714,26 @@ and print_exp_fun_parameter ~state parameter cmt_tbl =
       | None -> {lbl_loc with loc_end = pattern.ppat_loc.loc_end}
       | Some expr -> {lbl_loc with loc_end = expr.pexp_loc.loc_end}
     in
-    print_comments doc cmt_tbl cmt_loc
+    (* Without a default, [cmt_loc] ends before [=?]. *)
+    print_comments_before_marker doc cmt_tbl cmt_loc optional_label_suffix
 
 and print_expression_block ~state ~braces expr cmt_tbl =
-  let rec collect_rows acc expr =
+  let expr = Parsetree_viewer.unwrap_braces expr in
+  (* Include attributes and leading comments when preserving blank lines, but
+     look up comments using the original expression location. *)
+  let statement_row (expr : Parsetree.expression) doc =
+    let loc =
+      match get_first_leading_comment cmt_tbl expr.pexp_loc with
+      | Some comment ->
+        {(Comment.loc comment) with loc_end = expr.pexp_loc.loc_end}
+      | None -> (
+        match expr.pexp_attributes with
+        | ({loc}, _) :: _ -> {expr.pexp_loc with loc_start = loc.loc_start}
+        | [] -> expr.pexp_loc)
+    in
+    (loc, print_comments doc cmt_tbl expr.pexp_loc)
+  in
+  let rec collect_rows ~protect_regexp acc expr =
     match expr.Parsetree.pexp_desc with
     | Parsetree.Pexp_letmodule (mod_name, mod_expr, expr2) ->
       let name =
@@ -5385,9 +5743,7 @@ and print_expression_block ~state ~braces expr cmt_tbl =
       let name, mod_expr =
         match mod_expr.pmod_desc with
         | Pmod_constraint (mod_expr2, mod_type)
-          when not
-                 (ParsetreeViewer.has_await_attribute mod_expr.pmod_attributes)
-          ->
+          when not (Parsetree_viewer.mod_expr_has_attributes mod_expr) ->
           let name =
             Doc.concat
               [name; Doc.text ": "; print_mod_type ~state mod_type cmt_tbl]
@@ -5401,11 +5757,11 @@ and print_expression_block ~state ~braces expr cmt_tbl =
             Doc.text "module ";
             name;
             Doc.text " = ";
-            print_mod_expr ~state mod_expr cmt_tbl;
+            print_mod_expr_constraint_parens ~state mod_expr cmt_tbl;
           ]
       in
       let loc = {expr.pexp_loc with loc_end = mod_expr.pmod_loc.loc_end} in
-      collect_rows ((loc, let_module_doc) :: acc) expr2
+      collect_rows ~protect_regexp:false ((loc, let_module_doc) :: acc) expr2
     | Pexp_letexception (extension_constructor, expr2) ->
       let loc =
         let loc =
@@ -5420,7 +5776,7 @@ and print_expression_block ~state ~braces expr cmt_tbl =
       let let_exception_doc =
         print_exception_def ~state extension_constructor cmt_tbl
       in
-      collect_rows ((loc, let_exception_doc) :: acc) expr2
+      collect_rows ~protect_regexp:false ((loc, let_exception_doc) :: acc) expr2
     | Pexp_open (override_flag, longident_loc, expr2) ->
       let open_doc =
         Doc.concat
@@ -5432,17 +5788,15 @@ and print_expression_block ~state ~braces expr cmt_tbl =
           ]
       in
       let loc = {expr.pexp_loc with loc_end = longident_loc.loc.loc_end} in
-      collect_rows ((loc, open_doc) :: acc) expr2
+      collect_rows ~protect_regexp:false ((loc, open_doc) :: acc) expr2
     | Pexp_sequence (expr1, expr2) ->
       let expr_doc =
         let doc = print_expression ~state expr1 cmt_tbl in
-        match Parens.expr expr1 with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr1 braces
-        | Nothing -> doc
+        print_statement_expr ~protect_regexp expr1 (Parens.expr expr1) doc
       in
-      let loc = expr1.pexp_loc in
-      collect_rows ((loc, expr_doc) :: acc) expr2
+      collect_rows ~protect_regexp:true
+        (statement_row expr1 expr_doc :: acc)
+        expr2
     | Pexp_let (rec_flag, value_bindings, expr2) -> (
       let loc =
         let loc =
@@ -5474,18 +5828,15 @@ and print_expression_block ~state ~braces expr cmt_tbl =
       match expr2.pexp_desc with
       | Pexp_construct ({txt = Longident.Lident "()"}, _) ->
         List.rev ((loc, let_doc) :: acc)
-      | _ -> collect_rows ((loc, let_doc) :: acc) expr2)
+      | _ -> collect_rows ~protect_regexp:true ((loc, let_doc) :: acc) expr2)
     | _ ->
       let expr_doc =
         let doc = print_expression ~state expr cmt_tbl in
-        match Parens.expr expr with
-        | Parens.Parenthesized -> add_parens doc
-        | Braced braces -> print_braces doc expr braces
-        | Nothing -> doc
+        print_statement_expr ~protect_regexp expr (Parens.expr expr) doc
       in
-      List.rev ((expr.pexp_loc, expr_doc) :: acc)
+      List.rev (statement_row expr expr_doc :: acc)
   in
-  let rows = collect_rows [] expr in
+  let rows = collect_rows ~protect_regexp:false [] expr in
   let block =
     print_list ~get_loc:fst ~nodes:rows
       ~print:(fun (_, doc) _ -> doc)
@@ -5524,7 +5875,7 @@ and print_braces doc expr braces_loc =
     let open Location in
     braces_loc.loc_end.pos_lnum > braces_loc.loc_start.pos_lnum
   in
-  match expr.Parsetree.pexp_desc with
+  match (Parsetree_viewer.unwrap_braces expr).Parsetree.pexp_desc with
   | Pexp_letmodule _ | Pexp_letexception _ | Pexp_let _ | Pexp_open _
   | Pexp_sequence _ ->
     (* already has braces *)
@@ -5623,11 +5974,11 @@ and print_doc_comments ~state ?(sep = Doc.hard_line) cmt_tbl attrs =
  *   with a line break between, we respect the users' original layout *)
 and print_attributes ?loc ?(inline = false) ~state
     (attrs : Parsetree.attributes) cmt_tbl =
-  match ParsetreeViewer.filter_parsing_attrs attrs with
+  match attrs with
   | [] -> Doc.nil
   | attrs ->
     let comment_attrs, attrs =
-      ParsetreeViewer.partition_doc_comment_attributes attrs
+      Parsetree_viewer.partition_doc_comment_attributes attrs
     in
     let line_break =
       match loc with
@@ -5652,10 +6003,11 @@ and print_attributes ?loc ?(inline = false) ~state
       | _ ->
         Doc.concat
           [
+            (* A doc comment here follows an attribute and stays on its line *)
             Doc.group
-              (Doc.join_with_sep
+              (Doc.join ~sep:Doc.line
                  (List.map
-                    (fun attr -> print_attribute ~state attr cmt_tbl)
+                    (fun attr -> fst (print_attribute ~state attr cmt_tbl))
                     attrs));
             (if inline then Doc.space else line_break);
           ]
@@ -5666,13 +6018,15 @@ and print_payload ~state (payload : Parsetree.payload) cmt_tbl =
   match payload with
   | PStr [] -> Doc.nil
   | PStr [{pstr_desc = Pstr_eval (expr, attrs)}] ->
-    let expr_doc = print_expression_with_comments ~state expr cmt_tbl in
+    let expr_doc =
+      print_expression_with_comments_and_parens ~state expr cmt_tbl
+    in
     let needs_parens =
       match attrs with
       | [] -> false
       | _ -> true
     in
-    let should_hug = ParsetreeViewer.is_huggable_expression expr in
+    let should_hug = Parsetree_viewer.is_huggable_expression expr in
     if should_hug then
       Doc.concat
         [
@@ -5715,7 +6069,7 @@ and print_payload ~state (payload : Parsetree.payload) cmt_tbl =
           [
             Doc.line;
             Doc.text "if ";
-            print_expression_with_comments ~state expr cmt_tbl;
+            print_expression_with_comments_and_parens ~state expr cmt_tbl;
           ]
       | None -> Doc.nil
     in
@@ -5752,13 +6106,13 @@ and print_attribute ?(standalone = false) ~state
         [
           {
             pstr_desc =
-              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string (txt, _))}, _);
+              Pstr_eval ({pexp_desc = Pexp_constant (Pconst_string payload)}, _);
           };
         ] ) ->
     ( Doc.concat
         [
           Doc.text (if standalone then "/***" else "/**");
-          Doc.text txt;
+          Doc.text (String_literal.string_semantic payload);
           Doc.text "*/";
         ],
       Doc.hard_line )
@@ -5801,11 +6155,10 @@ and print_mod_expr ~state mod_expr cmt_tbl =
            ])
     | Pmod_unpack expr ->
       let should_hug =
-        match expr.pexp_desc with
+        match (Parsetree_viewer.unwrap_braces expr).pexp_desc with
         | Pexp_let _ -> true
-        | Pexp_constraint
-            ({pexp_desc = Pexp_let _}, {ptyp_desc = Ptyp_package _packageType})
-          ->
+        | Pexp_constraint (inner, {ptyp_desc = Ptyp_package _})
+          when Parsetree_viewer.is_block_expr inner ->
           true
         | _ -> false
       in
@@ -5832,7 +6185,7 @@ and print_mod_expr ~state mod_expr cmt_tbl =
         Doc.group
           (Doc.concat
              [
-               print_expression_with_comments ~state expr cmt_tbl;
+               print_expression_with_comments_and_parens ~state expr cmt_tbl;
                module_constraint;
              ])
       in
@@ -5852,21 +6205,32 @@ and print_mod_expr ~state mod_expr cmt_tbl =
     | Pmod_extension extension ->
       print_extension ~state ~at_module_lvl:false extension cmt_tbl
     | Pmod_apply _ ->
-      let args, call_expr = ParsetreeViewer.mod_expr_apply mod_expr in
+      let args, call_expr = Parsetree_viewer.mod_expr_apply mod_expr in
       let is_unit_sugar =
         match args with
-        | [{pmod_desc = Pmod_structure []}] -> true
+        | [{pmod_desc = Pmod_structure []; pmod_attributes = []}] -> true
         | _ -> false
       in
       let should_hug =
         match args with
-        | [{pmod_desc = Pmod_structure _}] -> true
+        | [
+         {
+           pmod_desc =
+             Pmod_structure _ | Pmod_await {pmod_desc = Pmod_structure _};
+         };
+        ] ->
+          true
         | _ -> false
+      in
+      let call_expr_doc =
+        let doc = print_mod_expr ~state call_expr cmt_tbl in
+        if Parens.mod_apply_callee call_expr then add_mod_expr_parens doc
+        else doc
       in
       Doc.group
         (Doc.concat
            [
-             print_mod_expr ~state call_expr cmt_tbl;
+             call_expr_doc;
              (if is_unit_sugar then
                 print_mod_apply_arg ~state
                   (List.hd args [@doesNotRaise])
@@ -5897,42 +6261,59 @@ and print_mod_expr ~state mod_expr cmt_tbl =
                     Doc.rparen;
                   ]);
            ])
-    | Pmod_constraint (mod_expr, mod_type) ->
+    | Pmod_constraint (inner, mod_type) ->
+      let doc =
+        Doc.concat
+          [
+            print_mod_expr ~state inner cmt_tbl;
+            Doc.text ": ";
+            print_mod_type ~state mod_type cmt_tbl;
+          ]
+      in
+      (* [@attr (M: S)]: without parens, the attributes would apply to [M] *)
+      if Parsetree_viewer.mod_expr_has_attributes mod_expr then
+        add_mod_expr_parens doc
+      else doc
+    | Pmod_functor _ -> print_mod_functor ~state mod_expr cmt_tbl
+    | Pmod_await inner ->
+      let inner_doc = print_mod_expr ~state inner cmt_tbl in
+      let inner_doc =
+        if Parens.mod_await_operand inner then add_mod_expr_parens inner_doc
+        else inner_doc
+      in
+      (* [@attr await M] does not parse: an await's attributes come after
+         [await], like a functor's on its first parameter *)
       Doc.concat
         [
-          print_mod_expr ~state mod_expr cmt_tbl;
-          Doc.text ": ";
-          print_mod_type ~state mod_type cmt_tbl;
+          Doc.text "await ";
+          print_mod_expr_attributes ~state mod_expr cmt_tbl;
+          inner_doc;
         ]
-    | Pmod_functor _ -> print_mod_functor ~state mod_expr cmt_tbl
   in
   let doc =
-    if ParsetreeViewer.has_await_attribute mod_expr.pmod_attributes then
-      match mod_expr.pmod_desc with
-      | Pmod_constraint _ ->
-        Doc.concat [Doc.text "await "; Doc.lparen; doc; Doc.rparen]
-      | _ -> Doc.concat [Doc.text "await "; doc]
-    else doc
+    match mod_expr.pmod_desc with
+    (* A functor's attributes belong to its first parameter, see
+       [print_mod_functor], an await's are printed above *)
+    | Pmod_functor _ | Pmod_await _ -> doc
+    | _ -> Doc.concat [print_mod_expr_attributes ~state mod_expr cmt_tbl; doc]
   in
   print_comments doc cmt_tbl mod_expr.pmod_loc
 
 and print_mod_functor ~state mod_expr cmt_tbl =
-  let parameters, return_mod_expr = ParsetreeViewer.mod_expr_functor mod_expr in
-  (* let shouldInline = match returnModExpr.pmod_desc with *)
-  (* | Pmod_structure _ | Pmod_ident _ -> true *)
-  (* | Pmod_constraint ({pmod_desc = Pmod_structure _}, _) -> true *)
-  (* | _ -> false *)
-  (* in *)
+  let parameters, return_mod_expr =
+    Parsetree_viewer.mod_expr_functor mod_expr
+  in
   let return_constraint, return_mod_expr =
     match return_mod_expr.pmod_desc with
-    | Pmod_constraint (mod_expr, mod_type) ->
+    | Pmod_constraint (mod_expr, mod_type)
+      when not (Parsetree_viewer.mod_expr_has_attributes return_mod_expr) ->
       let constraint_doc =
         let doc = print_mod_type ~state mod_type cmt_tbl in
         if Parens.mod_expr_functor_constraint mod_type then add_parens doc
         else doc
       in
       let mod_constraint = Doc.concat [Doc.text ": "; constraint_doc] in
-      (mod_constraint, print_mod_expr ~state mod_expr cmt_tbl)
+      (mod_constraint, print_mod_expr_constraint_parens ~state mod_expr cmt_tbl)
     | _ -> (Doc.nil, print_mod_expr ~state return_mod_expr cmt_tbl)
   in
   let parameters_doc =
@@ -5992,10 +6373,39 @@ and print_mod_functor_param ~state (attrs, lbl, opt_mod_type) cmt_tbl =
   in
   print_comments doc cmt_tbl cmt_loc
 
+(* A module expression's attributes, doc comments first, on one line with
+   it: unlike before a declaration, a line break here would leave the module
+   at the start of the next line *)
+and print_mod_expr_attributes ~state (mod_expr : Parsetree.module_expr) cmt_tbl
+    =
+  match mod_expr.pmod_attributes with
+  | [] -> Doc.nil
+  | attrs ->
+    let doc_comments, attrs =
+      Parsetree_viewer.partition_doc_comment_attributes attrs
+    in
+    Doc.concat
+      (List.map
+         (fun attr ->
+           Doc.concat [fst (print_attribute ~state attr cmt_tbl); Doc.space])
+         (doc_comments @ attrs))
+
 and print_mod_apply_arg ~state mod_expr cmt_tbl =
-  match mod_expr.pmod_desc with
-  | Pmod_structure [] -> Doc.text "()"
-  | _ -> print_mod_expr ~state mod_expr cmt_tbl
+  match mod_expr with
+  | {pmod_desc = Pmod_structure []; pmod_attributes = []} -> Doc.text "()"
+  | _ ->
+    let doc = print_mod_expr ~state mod_expr cmt_tbl in
+    (* The parser doesn't accept a doc comment at the start of an argument *)
+    if mod_expr_starts_with_doc_comment mod_expr then add_mod_expr_parens doc
+    else doc
+
+(* A constraint without attributes needs parens where [M: S] would not parse
+   or would mean something else: after [module M: T =], in a functor's
+   result, after [module type of] and inside [module(...)]. With attributes
+   it prints its own. *)
+and print_mod_expr_constraint_parens ~state mod_expr cmt_tbl =
+  let doc = print_mod_expr ~state mod_expr cmt_tbl in
+  if Parens.mod_constraint mod_expr then add_mod_expr_parens doc else doc
 
 and print_exception_def ~state (constr : Parsetree.extension_constructor)
     cmt_tbl =
@@ -6015,7 +6425,9 @@ and print_exception_def ~state (constr : Parsetree.extension_constructor)
       in
       Doc.concat
         [
-          print_constructor_arguments ~state ~indent:false args cmt_tbl; gadt_doc;
+          print_constructor_arguments ~name_loc:constr.pext_name.loc ~state
+            ~indent:false args cmt_tbl;
+          gadt_doc;
         ]
   in
   let name =
@@ -6055,7 +6467,9 @@ and print_extension_constructor ~state
       in
       Doc.concat
         [
-          print_constructor_arguments ~state ~indent:false args cmt_tbl; gadt_doc;
+          print_constructor_arguments ~name_loc:constr.pext_name.loc ~state
+            ~indent:false args cmt_tbl;
+          gadt_doc;
         ]
   in
   let name =
@@ -6067,20 +6481,24 @@ let print_type_params params = print_type_params ~state:(State.init ()) params
 let print_typ_expr t = print_typ_expr ~state:(State.init ()) t
 let print_expression e = print_expression ~state:(State.init ()) e
 let print_pattern p = print_pattern ~state:(State.init ()) p
+let print_attribute a t = fst (print_attribute ~state:(State.init ()) a t)
 
-let print_implementation ?(width = default_print_width)
+let implementation_doc (s : Parsetree.structure) ~comments =
+  let cmt_tbl = Comment_table.make () in
+  Comment_table.walk_structure s cmt_tbl comments;
+  print_structure ~state:(State.init ()) s cmt_tbl
+
+let interface_doc (s : Parsetree.signature) ~comments =
+  let cmt_tbl = Comment_table.make () in
+  Comment_table.walk_signature s cmt_tbl comments;
+  print_signature ~state:(State.init ()) s cmt_tbl
+
+let print_implementation ?(width = default_print_width) ?(newline = "\n")
     (s : Parsetree.structure) ~comments =
-  let cmt_tbl = CommentTable.make () in
-  CommentTable.walk_structure s cmt_tbl comments;
-  (* CommentTable.log cmt_tbl; *)
-  let doc = print_structure ~state:(State.init ()) s cmt_tbl in
-  (* Doc.debug doc; *)
-  Doc.to_string ~width doc ^ "\n"
+  Doc.to_string ~newline ~width (implementation_doc s ~comments) ^ newline
 
-let print_interface ?(width = default_print_width) (s : Parsetree.signature)
-    ~comments =
-  let cmt_tbl = CommentTable.make () in
-  CommentTable.walk_signature s cmt_tbl comments;
-  Doc.to_string ~width (print_signature ~state:(State.init ()) s cmt_tbl) ^ "\n"
+let print_interface ?(width = default_print_width) ?(newline = "\n")
+    (s : Parsetree.signature) ~comments =
+  Doc.to_string ~newline ~width (interface_doc s ~comments) ^ newline
 
-let print_structure = print_structure ~state:(State.init ())
+let print_structure s t = print_structure ~state:(State.init ()) s t

@@ -162,7 +162,7 @@ function makeOpenRouteDefinitionsCommand(title, routes) {
   return {
     title: title,
     command: `vscode-rescript-relay.open-route-definitions`,
-    arguments: routes.map(r => r.sourceFilePath + `;` + r.routeName + `;` + r.loc.line.toString() + `;` + r.loc.character.toString() + `;` + r.routeRendererFilePath)
+    arguments: routes.map(r => `${r.sourceFilePath};${r.routeName};${r.loc.line.toString()};${r.loc.character.toString()};${r.routeRendererFilePath}`)
   };
 }
 
@@ -196,6 +196,10 @@ function makeDocumentLink(range, fileUri, tooltip, param) {
   };
 }
 
+let DocumentChange$CreateFile$make = make;
+
+let DocumentChange$TextDocumentEdit$make = make$1;
+
 exports.makeDiagnostic = makeDiagnostic;
 exports.makeHover = makeHover;
 exports.completionItemToInt = completionItemToInt;
@@ -205,4 +209,6 @@ exports.DocumentChange = DocumentChange;
 exports.Command = Command;
 exports.makeCodeLensItem = makeCodeLensItem;
 exports.makeDocumentLink = makeDocumentLink;
+exports.DocumentChange$CreateFile$make = DocumentChange$CreateFile$make;
+exports.DocumentChange$TextDocumentEdit$make = DocumentChange$TextDocumentEdit$make;
 /* No side effect */

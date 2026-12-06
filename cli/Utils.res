@@ -196,7 +196,11 @@ let callPrivateCli = command => {
     "../bin/" ++
     switch (Os.platform(), arch()) {
     | ("darwin", "arm64") => "darwinarm64"
-    | (platform, _) => platform
+    | ("linux", "x64") => "linux"
+    | (platform, architecture) =>
+      JsError.throwWithMessage(
+        `Unsupported ResGraph alpha.7 generator platform: ${platform}/${architecture}. Supported: darwin/arm64 and linux/x64 (glibc).`,
+      )
     } ++ "/resgraph.exe"
   }
 
@@ -302,7 +306,7 @@ let setupWatcher = (~onResult, ~onStartRebuild, ~config: schemaConfig) => {
       let res = callPrivateCli(GenerateSchema(config))
       onResult(config, GeneratorResult(res))
     } catch {
-    | Exn.Error(error) =>
+    | JsExn(error) =>
       Stdlib.Console.error(`[${config.name}] Generator process failed.`)
       Stdlib.Console.error(error)
       onResult(config, GeneratorProcessFailure)

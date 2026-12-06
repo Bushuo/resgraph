@@ -2,7 +2,7 @@
 
 import * as Graphql from "graphql";
 import * as Nodecrypto from "node:crypto";
-import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.js";
+import * as Primitive_option from "@rescript/runtime/lib/es6/Primitive_option.mjs";
 
 function makeError(message, code) {
   return {

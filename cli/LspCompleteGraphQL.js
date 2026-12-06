@@ -3,8 +3,7 @@
 
 let Utils = require("./Utils.js");
 let Nodefs = require("node:fs");
-let Stdlib_Exn = require("@rescript/runtime/lib/js/Stdlib_Exn.js");
-let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.js");
+let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.cjs");
 let GraphqlLanguageService = require("graphql-language-service");
 
 function findOwner(state) {
@@ -68,37 +67,37 @@ function findLookupValue(token) {
 function hoverAtPos(path, pos, stateName) {
   try {
     let fileContents = Nodefs.readFileSync(path).toString("utf8");
-    let match = findLookupValue(GraphqlLanguageService.getTokenAtPosition(fileContents, pos));
-    if (match === undefined) {
+    let typename = findLookupValue(GraphqlLanguageService.getTokenAtPosition(fileContents, pos));
+    if (typename === undefined) {
       return;
     }
-    if (match.TAG === "Typename") {
-      let match$1 = Utils.callPrivateCli({
+    if (typename.TAG === "Typename") {
+      let match = Utils.callPrivateCli({
         TAG: "HoverGraphQL",
         filePath: path,
-        hoverHint: match._0,
+        hoverHint: typename._0,
         stateName: stateName
       });
-      if (typeof match$1 !== "object" || match$1.status !== "Hover") {
+      if (typeof match !== "object" || match.status !== "Hover") {
         return;
       } else {
-        return match$1.item;
+        return match.item;
       }
     }
-    let match$2 = Utils.callPrivateCli({
+    let match$1 = Utils.callPrivateCli({
       TAG: "HoverGraphQL",
       filePath: path,
-      hoverHint: match.ownerTypeName + `.` + match.fieldName,
+      hoverHint: `${typename.ownerTypeName}.${typename.fieldName}`,
       stateName: stateName
     });
-    if (typeof match$2 !== "object" || match$2.status !== "Hover") {
+    if (typeof match$1 !== "object" || match$1.status !== "Hover") {
       return;
     } else {
-      return match$2.item;
+      return match$1.item;
     }
   } catch (raw_e) {
     let e = Primitive_exceptions.internalToException(raw_e);
-    if (e.RE_EXN_ID === Stdlib_Exn.$$Error) {
+    if (e.RE_EXN_ID === "JsExn") {
       console.error(e._1);
       return;
     }
@@ -109,37 +108,37 @@ function hoverAtPos(path, pos, stateName) {
 function definitionAtPos(path, pos, stateName) {
   try {
     let fileContents = Nodefs.readFileSync(path).toString("utf8");
-    let match = findLookupValue(GraphqlLanguageService.getTokenAtPosition(fileContents, pos));
-    if (match === undefined) {
+    let typename = findLookupValue(GraphqlLanguageService.getTokenAtPosition(fileContents, pos));
+    if (typename === undefined) {
       return;
     }
-    if (match.TAG === "Typename") {
-      let match$1 = Utils.callPrivateCli({
+    if (typename.TAG === "Typename") {
+      let match = Utils.callPrivateCli({
         TAG: "Definition",
         filePath: path,
-        definitionHint: match._0,
+        definitionHint: typename._0,
         stateName: stateName
       });
-      if (typeof match$1 !== "object" || match$1.status !== "Definition") {
+      if (typeof match !== "object" || match.status !== "Definition") {
         return;
       } else {
-        return match$1.item;
+        return match.item;
       }
     }
-    let match$2 = Utils.callPrivateCli({
+    let match$1 = Utils.callPrivateCli({
       TAG: "Definition",
       filePath: path,
-      definitionHint: match.ownerTypeName + `.` + match.fieldName,
+      definitionHint: `${typename.ownerTypeName}.${typename.fieldName}`,
       stateName: stateName
     });
-    if (typeof match$2 !== "object" || match$2.status !== "Definition") {
+    if (typeof match$1 !== "object" || match$1.status !== "Definition") {
       return;
     } else {
-      return match$2.item;
+      return match$1.item;
     }
   } catch (raw_e) {
     let e = Primitive_exceptions.internalToException(raw_e);
-    if (e.RE_EXN_ID === Stdlib_Exn.$$Error) {
+    if (e.RE_EXN_ID === "JsExn") {
       console.error(e._1);
       return;
     }

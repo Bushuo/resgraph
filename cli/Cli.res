@@ -4,7 +4,6 @@
 external argv: array<option<string>> = "process.argv"
 
 module Console = Stdlib.Console
-module JsExn = Js.Exn
 
 open PerfHooks.Performance
 
@@ -167,7 +166,7 @@ let buildSchemas = (config: Utils.config, schemas: array<Utils.schemaConfig>) =>
         hadError := true
       }
     } catch {
-    | Exn.Error(error) =>
+    | JsExn(error) =>
       Console.error(`[${schema.name}] Generator process failed.`)
       Console.error(error)
       hadError := true
@@ -321,7 +320,7 @@ try {
     Console.log(helpText)
   }
 } catch {
-| Exn.Error(error) =>
+| JsExn(error) =>
   Console.error(error)
   Process.process->Process.exitWithCode(1)
 | _ =>

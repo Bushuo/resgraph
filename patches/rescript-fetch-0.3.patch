@@ -1,0 +1,16 @@
+diff --git a/src/Fetch.res b/src/Fetch.res
+--- a/src/Fetch.res
++++ b/src/Fetch.res
+@@ -97,9 +97,9 @@
+   @send
+   external forEach: (t, (string, string, t) => unit) => unit = "forEach"
+ 
+-  @send external entries: t => Iterator.t<(string, string)> = "entries"
+-  @send external keys: t => Iterator.t<string> = "keys"
+-  @send external values: t => Iterator.t<string> = "values"
++  @send external entries: t => iterable<(string, string)> = "entries"
++  @send external keys: t => iterable<string> = "keys"
++  @send external values: t => iterable<string> = "values"
+ }
+ 
+ module Request = {

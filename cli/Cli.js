@@ -4,31 +4,30 @@
 
 let Lsp = require("./Lsp.js");
 let Utils = require("./Utils.js");
-let Stdlib = require("@rescript/runtime/lib/js/Stdlib.js");
+let Stdlib = require("@rescript/runtime/lib/js/Stdlib.cjs");
 let Process = require("process");
-let Stdlib_Exn = require("@rescript/runtime/lib/js/Stdlib_Exn.js");
 let InitProject = require("./InitProject.js");
-let Stdlib_List = require("@rescript/runtime/lib/js/Stdlib_List.js");
+let Stdlib_List = require("@rescript/runtime/lib/js/Stdlib_List.cjs");
 let ErrorPrinter = require("./ErrorPrinter.js");
-let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.js");
-let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.js");
+let Stdlib_Array = require("@rescript/runtime/lib/js/Stdlib_Array.cjs");
+let Stdlib_Option = require("@rescript/runtime/lib/js/Stdlib_Option.cjs");
 let Nodeperf_hooks = require("node:perf_hooks");
 let GeneratedArtifacts = require("./GeneratedArtifacts.js");
-let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.js");
+let Primitive_exceptions = require("@rescript/runtime/lib/js/Primitive_exceptions.cjs");
 
 let args = Stdlib_Array.keepSome(process.argv.slice(2));
 
 let argsList = Stdlib_List.fromArray(args);
 
 function printBuildTime(schema, buildDuration, showSchemaName) {
-  let prefix = showSchemaName ? `[` + schema.name + `] ` : "";
-  console.log(prefix + `Build succeeded in ` + (buildDuration / 1000).toFixed(2) + ` seconds.`);
+  let prefix = showSchemaName ? `[${schema.name}] ` : "";
+  console.log(`${prefix}Build succeeded in ${(buildDuration / 1000).toFixed(2)} seconds.`);
 }
 
 function printAuthorizationBaselineWarning(authorization) {
   let baselinePath = Stdlib_Option.flatMap(authorization, authorization => authorization.baselinePath);
   if (baselinePath !== undefined) {
-    console.warn(`⚠️ Authorization baseline active: fields listed in ` + baselinePath + ` are not protected by required authorization coverage.`);
+    console.warn(`⚠️ Authorization baseline active: fields listed in ${baselinePath} are not protected by required authorization coverage.`);
     return;
   }
 }
@@ -135,7 +134,7 @@ function selectSchemas(config, schemaName) {
   if (schema !== undefined) {
     return [schema];
   } else {
-    console.error(`Unknown ResGraph schema "` + schemaName + `".`);
+    console.error(`Unknown ResGraph schema "${schemaName}".`);
     Process.exit(1);
     return [];
   }
@@ -187,9 +186,7 @@ function printFindDefinition(target, jsonOutput, schemaName) {
 
 function buildSchemas(config, schemas) {
   let showSchemaName = !config.legacy || schemas.length > 1;
-  let hadError = {
-    contents: false
-  };
+  let hadError = false;
   schemas.forEach(schema => {
     let timeStart = Nodeperf_hooks.performance.now();
     try {
@@ -206,28 +203,28 @@ function buildSchemas(config, schemas) {
           return printAuthorizationBaselineWarning(schema.authorization);
         case "Error" :
           if (showSchemaName) {
-            console.error(`[` + schema.name + `] Schema generation failed.`);
+            console.error(`[${schema.name}] Schema generation failed.`);
           }
           ErrorPrinter.printErrors(match.errors);
-          hadError.contents = true;
+          hadError = true;
           return;
         default:
           return;
       }
     } catch (raw_error) {
       let error = Primitive_exceptions.internalToException(raw_error);
-      if (error.RE_EXN_ID === Stdlib_Exn.$$Error) {
-        console.error(`[` + schema.name + `] Generator process failed.`);
+      if (error.RE_EXN_ID === "JsExn") {
+        console.error(`[${schema.name}] Generator process failed.`);
         console.error(error._1);
-        hadError.contents = true;
-      } else {
-        console.error(`[` + schema.name + `] Generator process failed.`);
-        hadError.contents = true;
+        hadError = true;
+        return;
       }
+      console.error(`[${schema.name}] Generator process failed.`);
+      hadError = true;
       return;
     }
   });
-  if (hadError.contents) {
+  if (hadError) {
     Process.exit(1);
     return;
   }
@@ -254,7 +251,7 @@ function generateAuthorizationBaseline(schemaName) {
       if (typeof match === "object") {
         switch (match.status) {
           case "Success" :
-            console.log(`Authorization baseline written to ` + baselinePath + `.`);
+            console.log(`Authorization baseline written to ${baselinePath}.`);
             return printAuthorizationBaselineWarning(newrecord);
           case "Error" :
             ErrorPrinter.printErrors(match.errors);
@@ -270,7 +267,7 @@ function generateAuthorizationBaseline(schemaName) {
     Process.exit(1);
     return;
   }
-  console.error(`Required authorization must be configured for schema "` + schema$1.name + `" before creating a baseline.`);
+  console.error(`Required authorization must be configured for schema "${schema$1.name}" before creating a baseline.`);
   Process.exit(1);
 }
 
@@ -396,23 +393,27 @@ try {
           return;
         }
         let match = res._0;
-        if (typeof match === "object") {
-          switch (match.status) {
-            case "Success" :
-              printBuildTime(schema, Nodeperf_hooks.performance.now() - timeStart, showSchemaName);
-              return printAuthorizationBaselineWarning(schema.authorization);
-            case "Error" :
-              if (showSchemaName) {
-                console.error(`[` + schema.name + `] Schema generation failed.`);
-              }
-              return ErrorPrinter.printErrors(match.errors);
-          }
+        if (typeof match !== "object") {
+          console.error(`[${schema.name}] Unexpected generator response.`);
+          return;
         }
-        console.error(`[` + schema.name + `] Unexpected generator response.`);
+        switch (match.status) {
+          case "Success" :
+            printBuildTime(schema, Nodeperf_hooks.performance.now() - timeStart, showSchemaName);
+            return printAuthorizationBaselineWarning(schema.authorization);
+          case "Error" :
+            if (showSchemaName) {
+              console.error(`[${schema.name}] Schema generation failed.`);
+            }
+            return ErrorPrinter.printErrors(match.errors);
+          default:
+            console.error(`[${schema.name}] Unexpected generator response.`);
+            return;
+        }
       }, schema => {
         timeStarts[schema.name] = Nodeperf_hooks.performance.now();
         if (showSchemaName) {
-          console.log(`[` + schema.name + `] Rebuilding.`);
+          console.log(`[${schema.name}] Rebuilding.`);
         } else {
           console.log("Rebuilding.");
         }
@@ -422,7 +423,7 @@ try {
   }
 } catch (raw_error) {
   let error = Primitive_exceptions.internalToException(raw_error);
-  if (error.RE_EXN_ID === Stdlib_Exn.$$Error) {
+  if (error.RE_EXN_ID === "JsExn") {
     console.error(error._1);
     Process.exit(1);
   } else {
@@ -433,10 +434,7 @@ try {
 
 let Console;
 
-let JsExn;
-
 exports.Console = Console;
-exports.JsExn = JsExn;
 exports.args = args;
 exports.argsList = argsList;
 exports.printBuildTime = printBuildTime;

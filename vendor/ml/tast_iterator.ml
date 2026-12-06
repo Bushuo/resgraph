@@ -117,7 +117,6 @@ let pat sub {pat_extra; pat_desc; pat_env; _} =
   let extra = function
     | Tpat_type _ -> ()
     | Tpat_unpack -> ()
-    | Tpat_open (_, _, env) -> sub.env sub env
     | Tpat_constraint ct -> sub.typ sub ct
   in
   sub.env sub pat_env;
@@ -125,11 +124,13 @@ let pat sub {pat_extra; pat_desc; pat_env; _} =
   match pat_desc with
   | Tpat_any -> ()
   | Tpat_var _ -> ()
-  | Tpat_constant _ -> ()
+  | Tpat_constant _ | Tpat_interval _ -> ()
   | Tpat_tuple l -> List.iter (sub.pat sub) l
   | Tpat_construct (_, _, l) -> List.iter (sub.pat sub) l
   | Tpat_variant (_, po, _) -> Option.iter (sub.pat sub) po
-  | Tpat_record (l, _) -> List.iter (fun (_, _, i, _) -> sub.pat sub i) l
+  | Tpat_record (l, _, _rest) -> List.iter (fun (_, _, i, _) -> sub.pat sub i) l
+  | Tpat_dict entries ->
+    List.iter (fun {tdp_pattern} -> sub.pat sub tdp_pattern) entries
   | Tpat_array l -> List.iter (sub.pat sub) l
   | Tpat_or (p1, p2, _) ->
     sub.pat sub p1;
@@ -139,8 +140,7 @@ let pat sub {pat_extra; pat_desc; pat_env; _} =
 let expr sub {exp_extra; exp_desc; exp_env; _} =
   let extra = function
     | Texp_constraint cty -> sub.typ sub cty
-    | Texp_coerce cty2 -> sub.typ sub cty2
-    | Texp_newtype _ -> ()
+    | Texp_coerce {target} -> sub.typ sub target
     | Texp_open (_, _, _, _) -> ()
   in
   List.iter (fun (e, _, _) -> extra e) exp_extra;
@@ -151,7 +151,9 @@ let expr sub {exp_extra; exp_desc; exp_env; _} =
   | Texp_let (rec_flag, list, exp) ->
     sub.value_bindings sub (rec_flag, list);
     sub.expr sub exp
-  | Texp_function {case; _} -> sub.case sub case
+  | Texp_function {params; body} ->
+    List.iter (fun {fp_pat} -> sub.pat sub fp_pat) params;
+    sub.expr sub body
   | Texp_apply {funct = exp; args = list} ->
     sub.expr sub exp;
     List.iter (fun (_, o) -> Option.iter (sub.expr sub) o) list
@@ -159,24 +161,27 @@ let expr sub {exp_extra; exp_desc; exp_env; _} =
     sub.expr sub exp;
     sub.cases sub list1;
     sub.cases sub list2
-  | Texp_try (exp, cases) ->
+  | Texp_try (exp, cases, finally) ->
     sub.expr sub exp;
-    sub.cases sub cases
+    sub.cases sub cases;
+    Option.iter (sub.expr sub) finally
   | Texp_tuple list -> List.iter (sub.expr sub) list
   | Texp_construct (_, _, args) -> List.iter (sub.expr sub) args
   | Texp_variant (_, expo) -> Option.iter (sub.expr sub) expo
   | Texp_record {fields; extended_expression; _} ->
-    Array.iter
-      (function
-        | _, Kept _, _ -> ()
-        | _, Overridden (_, exp), _ -> sub.expr sub exp)
-      fields;
+    Array.iter (fun (_, _, exp) -> sub.expr sub exp) fields;
     Option.iter (sub.expr sub) extended_expression
   | Texp_field (exp, _, _) -> sub.expr sub exp
   | Texp_setfield (exp1, _, _, exp2) ->
     sub.expr sub exp1;
     sub.expr sub exp2
   | Texp_array list -> List.iter (sub.expr sub) list
+  | Texp_dict entries ->
+    List.iter
+      (function
+        | Tdict_entry (_, exp) | Tdict_spread exp -> sub.expr sub exp)
+      entries
+  | Texp_spread (_, parts) -> List.iter (sub.expr sub) parts
   | Texp_ifthenelse (exp1, exp2, expo) ->
     sub.expr sub exp1;
     sub.expr sub exp2;
@@ -184,6 +189,7 @@ let expr sub {exp_extra; exp_desc; exp_env; _} =
   | Texp_sequence (exp1, exp2) ->
     sub.expr sub exp1;
     sub.expr sub exp2
+  | Texp_break | Texp_continue -> ()
   | Texp_while (exp1, exp2) ->
     sub.expr sub exp1;
     sub.expr sub exp2
@@ -191,9 +197,22 @@ let expr sub {exp_extra; exp_desc; exp_env; _} =
     sub.expr sub exp1;
     sub.expr sub exp2;
     sub.expr sub exp3
-  | Texp_send (exp, _, expo) ->
+  | Texp_for_of (_, _, exp1, exp2) ->
+    sub.expr sub exp1;
+    sub.expr sub exp2
+  | Texp_for_await_of (_, _, exp1, exp2) ->
+    sub.expr sub exp1;
+    sub.expr sub exp2
+  | Texp_template {values} -> List.iter (sub.expr sub) values
+  | Texp_tagged_template {tag; values} ->
+    sub.expr sub tag;
+    List.iter (sub.expr sub) values
+  | Texp_object_get (exp, _) -> sub.expr sub exp
+  | Texp_object_set (exp, _, v) ->
     sub.expr sub exp;
-    Option.iter (sub.expr sub) expo
+    sub.expr sub v
+  | Texp_object_literal fields ->
+    List.iter (fun (_, e) -> sub.expr sub e) fields
   | Texp_letmodule (_, _, mexpr, exp) ->
     sub.module_expr sub mexpr;
     sub.expr sub exp
@@ -202,7 +221,6 @@ let expr sub {exp_extra; exp_desc; exp_env; _} =
     sub.expr sub exp
   | Texp_assert exp -> sub.expr sub exp
   | Texp_pack mexpr -> sub.module_expr sub mexpr
-  | Texp_extension_constructor _ -> ()
 
 let package_type sub {pack_fields; _} =
   List.iter (fun (_, p) -> sub.typ sub p) pack_fields
@@ -284,8 +302,8 @@ let typ sub {ctyp_desc; ctyp_env; _} =
   match ctyp_desc with
   | Ttyp_any -> ()
   | Ttyp_var _ -> ()
-  | Ttyp_arrow (arg, ret, _) ->
-    sub.typ sub arg.typ;
+  | Ttyp_arrow (params, ret) ->
+    List.iter (fun (arg : Typedtree.arg) -> sub.typ sub arg.typ) params;
     sub.typ sub ret
   | Ttyp_tuple list -> List.iter (sub.typ sub) list
   | Ttyp_constr (_, _, list) -> List.iter (sub.typ sub) list

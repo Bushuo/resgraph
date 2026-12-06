@@ -154,7 +154,7 @@ let hoverAtPos = (~path, ~pos: LspProtocol.loc, ~stateName) => {
       }
     }
   } catch {
-  | Exn.Error(e) =>
+  | JsExn(e) =>
     Console.error(e)
     None
   }
@@ -185,7 +185,7 @@ let definitionAtPos = (~path, ~pos: LspProtocol.loc, ~stateName) => {
       }
     }
   } catch {
-  | Exn.Error(e) =>
+  | JsExn(e) =>
     Console.error(e)
     None
   }

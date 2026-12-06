@@ -1,59 +1,37 @@
 {
   "name": "resgraph",
-  "version": "1.3.4",
-  "description": "Build GraphQL servers in ReScript.",
+  "version": "1.3.4-rescript13-alpha7.1",
+  "description": "ResGraph experimental fork for exact ReScript 13.0.0-alpha.7",
   "main": "index.js",
   "scripts": {
-    "prepublish": "npm run build",
+    "prepare:bindings": "node scripts/apply-binding-patches.mjs",
     "build": "rescript clean && npm run res:build && esbuild --external:vscode-jsonrpc --external:chokidar --platform=node --format=esm --bundle cli/Cli.mjs --outfile=dist/Cli.mjs --minify --tree-shaking",
-    "res:build": "rescript",
-    "res:watch": "rescript -w",
-    "test:package": "node tests/package-runtime-outputs.mjs"
+    "res:build": "rescript build",
+    "res:watch": "rescript watch",
+    "test:package": "node tests/package-runtime-outputs.mjs",
+    "test:consumer": "node tests/alpha7/packed-consumer.mjs"
   },
-  "bin": {
-    "resgraph": "dist/Cli.mjs"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/zth/resgraph.git"
-  },
-  "keywords": [],
-  "author": "",
+  "bin": {"resgraph": "dist/Cli.mjs"},
+  "repository": {"type": "git", "url": "git+https://github.com/Bushuo/resgraph.git"},
   "license": "ISC",
-  "bugs": {
-    "url": "https://github.com/zth/resgraph/issues"
-  },
-  "homepage": "https://github.com/zth/resgraph#readme",
-  "engines": {
-    "node": ">=20.11.0"
-  },
-  "peerDependencies": {
-    "@glennsl/rescript-fetch": ">=0.2.0",
-    "rescript": ">=12.3.0"
-  },
+  "bugs": {"url": "https://github.com/Bushuo/resgraph/issues"},
+  "homepage": "https://github.com/Bushuo/resgraph#readme",
+  "engines": {"node": ">=24"},
+  "peerDependencies": {"@glennsl/rescript-fetch": "0.3.0", "rescript": "13.0.0-alpha.7"},
   "dependencies": {
-    "@glennsl/rescript-fetch": "^0.2.2",
-    "chokidar": "^3.5.3",
-    "graphql-language-service": "^5.1.6",
-    "rescript-nodejs": "^16.1.0",
-    "vscode-jsonrpc": "^5.0.1"
+    "@glennsl/rescript-fetch": "0.3.0",
+    "chokidar": "3.6.0",
+    "graphql-language-service": "5.5.2",
+    "rescript-nodejs": "17.0.0",
+    "vscode-jsonrpc": "5.0.1"
   },
   "devDependencies": {
-    "chalk": "^5.2.0",
-    "dataloader": "^2.2.2",
-    "esbuild": "^0.23.1",
-    "rescript": "^12.3.0"
+    "@rescript/runtime": "13.0.0-alpha.7",
+    "chalk": "5.6.2",
+    "dataloader": "2.2.3",
+    "esbuild": "0.23.1",
+    "graphql": "16.14.2",
+    "rescript": "13.0.0-alpha.7"
   },
-  "files": [
-    "bin/*",
-    "src/res",
-    "lib",
-    "cli/*",
-    "dist/Cli.mjs",
-    "rescript.json",
-    "package.json",
-    "LICENSE",
-    "README.md",
-    "CHANGELOG.md"
-  ]
+  "files": ["bin/*", "src/res", "lib", "cli/*", "dist/Cli.mjs", "rescript.json", "package.json", "LICENSE", "README.md", "CHANGELOG.md", "ALPHA7.md", "patches", "scripts/apply-binding-patches.mjs", "vendor/rescript13-licenses"]
 }
